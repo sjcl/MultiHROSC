@@ -1,0 +1,272 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod osc;
+mod pulsoid;
+mod worker;
+
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use config::Config;
+use eframe::egui::{self, Color32, RichText};
+use worker::{State, Worker};
+
+const TOKEN_PAGE: &str = "https://pulsoid.net/ui/keys";
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([400.0, 520.0])
+            .with_min_inner_size([340.0, 360.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "MultiHROSC",
+        options,
+        Box::new(|cc| {
+            install_japanese_font(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
+    )
+}
+
+fn install_japanese_font(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        "C:/Windows/Fonts/YuGothM.ttc",
+        "C:/Windows/Fonts/meiryo.ttc",
+        "C:/Windows/Fonts/msgothic.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "japanese".into(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in fonts.families.values_mut() {
+        family.push("japanese".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+struct App {
+    config: Config,
+    saved: Config,
+    new_port: String,
+    show_token: bool,
+    worker: Option<Worker>,
+    error: Option<String>,
+}
+
+impl App {
+    fn new() -> Self {
+        let (config, error) = Config::load();
+        Self {
+            saved: config.clone(),
+            config,
+            new_port: String::new(),
+            show_token: false,
+            worker: None,
+            error,
+        }
+    }
+
+    fn save(&mut self) {
+        if self.config == self.saved {
+            return;
+        }
+        // 失敗しても毎フレーム再試行しないよう、先に記録する。
+        self.saved = self.config.clone();
+        self.error = self
+            .config
+            .save()
+            .err()
+            .map(|e| format!("設定を保存できませんでした: {e}"));
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        self.error = None;
+        self.save();
+        let ctx = ctx.clone();
+        match Worker::start(
+            pulsoid::URL.into(),
+            self.config.token.trim().into(),
+            self.config.osc.clone(),
+            move || ctx.request_repaint(),
+        ) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn status_ui(&mut self, ui: &mut egui::Ui) {
+        let status = self.worker.as_ref().map(Worker::status);
+        let bpm = status.as_ref().and_then(|s| s.bpm);
+        ui.vertical_centered(|ui| {
+            let text = bpm.map_or("--".to_owned(), |b| b.to_string());
+            ui.label(
+                RichText::new(format!("♥ {text}"))
+                    .size(52.0)
+                    .color(Color32::from_rgb(230, 80, 100)),
+            );
+            let warn = ui.visuals().warn_fg_color;
+            let red = ui.visuals().error_fg_color;
+            match status.as_ref().map(|s| &s.state) {
+                None => ui.label("未接続"),
+                Some(State::Connecting) => ui.label("接続中…"),
+                Some(State::Connected) if bpm.is_some() => ui.label("受信中"),
+                Some(State::Connected) => ui.label("接続済み（心拍データ待ち）"),
+                Some(State::Retrying(e)) => ui.colored_label(warn, e),
+                Some(State::Failed(e)) => ui.colored_label(red, e),
+            };
+            if let Some(e) = status.as_ref().and_then(|s| s.osc_error.as_ref()) {
+                ui.colored_label(red, format!("OSC 送信エラー: {e}"));
+            }
+            if let Some(e) = &self.error {
+                ui.colored_label(red, e);
+            }
+            ui.add_space(4.0);
+
+            let running = status.is_some_and(|s| !matches!(s.state, State::Failed(_)));
+            if running {
+                if ui.button("切断").clicked()
+                    && let Some(worker) = self.worker.take()
+                {
+                    worker.request_stop();
+                }
+            } else {
+                let ready = !self.config.token.trim().is_empty();
+                let button = ui.add_enabled(ready, egui::Button::new("接続"));
+                if button
+                    .on_disabled_hover_text("トークンを入力してください")
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.start(&ctx);
+                }
+            }
+        });
+    }
+
+    fn token_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Pulsoid トークン");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.token)
+                .password(!self.show_token)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_token, "表示");
+            ui.hyperlink_to("トークンを発行", TOKEN_PAGE);
+        });
+        if self.worker.is_some() {
+            ui.weak("トークンの変更は再接続後に反映されます");
+        }
+    }
+
+    fn ports_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("OSC 送信先ポート (127.0.0.1)");
+        let ports = &mut self.config.osc.ports;
+        let mut remove = None;
+        for (i, port) in ports.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.monospace(format!("{port:>5}"));
+                if ui.button("削除").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            ports.remove(i);
+        }
+        if ports.is_empty() {
+            ui.weak("送信先がありません");
+        }
+
+        let parsed = self.new_port.trim().parse::<u16>().ok();
+        let valid = parsed.filter(|p| *p != 0 && !ports.contains(p));
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.new_port)
+                    .hint_text("例: 9010")
+                    .desired_width(80.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui
+                .add_enabled(valid.is_some(), egui::Button::new("追加"))
+                .on_disabled_hover_text("1〜65535 の未登録のポートを入力してください")
+                .clicked();
+            if (enter || clicked)
+                && let Some(port) = valid
+            {
+                ports.push(port);
+                self.new_port.clear();
+            }
+        });
+    }
+
+    fn params_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("追加のアバターパラメーター").show(ui, |ui| {
+            ui.weak("名前を入力した項目だけ送信します");
+            let extra = &mut self.config.osc.extra_params;
+            egui::Grid::new("params").num_columns(2).show(ui, |ui| {
+                for (label, name) in [
+                    ("Int (0〜255)", &mut extra.int),
+                    ("Float (0〜1)", &mut extra.percent),
+                    ("Float (-1〜1)", &mut extra.full_percent),
+                    ("Bool (受信中)", &mut extra.connected),
+                ] {
+                    ui.label(label);
+                    ui.text_edit_singleline(name);
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    self.status_ui(ui);
+                    ui.separator();
+                    self.token_ui(ui);
+                    ui.separator();
+                    self.ports_ui(ui);
+                    ui.separator();
+                    self.params_ui(ui);
+                });
+        });
+
+        // 入力途中の値を送信・保存しないよう、編集が終わってから反映する。
+        if self.config != self.saved && !ui.ctx().egui_wants_keyboard_input() {
+            if let Some(worker) = &self.worker {
+                worker.set_osc(self.config.osc.clone());
+            }
+            self.save();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+        if let Some(worker) = self.worker.take() {
+            worker.request_stop();
+            // 心拍数なし (0) の送信を待つ。接続試行中なら待ちきらずに終了する。
+            let end = Instant::now() + Duration::from_secs(1);
+            while !worker.is_finished() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}

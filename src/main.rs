@@ -1,18 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod ble;
 mod config;
 mod osc;
 mod pulsoid;
+mod source;
 mod worker;
 
 use std::{
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use config::Config;
+use config::{BleDevice, Config, Source};
 use eframe::egui::{self, Color32, RichText};
+use source::{Connector, HeartRateSource};
 use worker::{State, Worker};
 
 const TOKEN_PAGE: &str = "https://pulsoid.net/ui/keys";
@@ -64,6 +68,10 @@ struct App {
     show_token: bool,
     worker: Option<Worker>,
     error: Option<String>,
+    /// `None` は未取得。
+    ble_devices: Option<Vec<BleDevice>>,
+    ble_scan: Option<mpsc::Receiver<Result<Vec<BleDevice>, String>>>,
+    ble_error: Option<String>,
 }
 
 impl App {
@@ -76,6 +84,90 @@ impl App {
             show_token: false,
             worker: None,
             error,
+            ble_devices: None,
+            ble_scan: None,
+            ble_error: None,
+        }
+    }
+
+    /// 停止済み（エラーで停止した場合を含む）でなければ true。
+    fn running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| !matches!(w.status().state, State::Failed(_)))
+    }
+
+    /// 開始できない理由。
+    fn not_ready(&self) -> Option<&'static str> {
+        match self.config.source {
+            Source::Pulsoid if self.config.token.trim().is_empty() => {
+                Some("トークンを入力してください")
+            }
+            Source::Ble if self.config.ble_device.is_none() => Some("心拍計を選択してください"),
+            _ => None,
+        }
+    }
+
+    fn connector(&self) -> Result<Connector, String> {
+        match self.config.source {
+            Source::Pulsoid => {
+                let token = self.config.token.trim().to_owned();
+                Ok(Box::new(move || {
+                    let client = pulsoid::Client::connect(pulsoid::URL, &token)?;
+                    Ok(Box::new(client) as Box<dyn HeartRateSource>)
+                }))
+            }
+            #[cfg(windows)]
+            Source::Ble => {
+                let id = self
+                    .config
+                    .ble_device
+                    .as_ref()
+                    .ok_or("心拍計を選択してください")?
+                    .id
+                    .clone();
+                Ok(Box::new(move || {
+                    Ok(Box::new(ble::Client::connect(&id)?) as Box<dyn HeartRateSource>)
+                }))
+            }
+            #[cfg(not(windows))]
+            Source::Ble => Err("BLE 心拍計は Windows でのみ使用できます".into()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn scan_ble(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(ble::paired_devices());
+            ctx.request_repaint();
+        });
+        self.ble_scan = Some(rx);
+    }
+
+    #[cfg(not(windows))]
+    fn scan_ble(&mut self, _ctx: &egui::Context) {
+        self.ble_devices = Some(Vec::new());
+    }
+
+    fn receive_ble_scan(&mut self) {
+        let Some(rx) = &self.ble_scan else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("デバイスの検索に失敗しました".into()),
+        };
+        self.ble_scan = None;
+        match result {
+            Ok(devices) => {
+                self.ble_devices = Some(devices);
+                self.ble_error = None;
+            }
+            Err(e) => {
+                self.ble_devices = Some(Vec::new());
+                self.ble_error = Some(e);
+            }
         }
     }
 
@@ -96,12 +188,12 @@ impl App {
         self.error = None;
         self.save();
         let ctx = ctx.clone();
-        match Worker::start(
-            pulsoid::URL.into(),
-            self.config.token.trim().into(),
-            self.config.osc.clone(),
-            move || ctx.request_repaint(),
-        ) {
+        let started = self.connector().and_then(|connect| {
+            Worker::start(connect, self.config.osc.clone(), move || {
+                ctx.request_repaint()
+            })
+        });
+        match started {
             Ok(worker) => self.worker = Some(worker),
             Err(e) => self.error = Some(e),
         }
@@ -135,25 +227,92 @@ impl App {
             }
             ui.add_space(4.0);
 
-            let running = status.is_some_and(|s| !matches!(s.state, State::Failed(_)));
-            if running {
+            if self.running() {
                 if ui.button("切断").clicked()
                     && let Some(worker) = self.worker.take()
                 {
                     worker.request_stop();
                 }
             } else {
-                let ready = !self.config.token.trim().is_empty();
-                let button = ui.add_enabled(ready, egui::Button::new("接続"));
-                if button
-                    .on_disabled_hover_text("トークンを入力してください")
-                    .clicked()
-                {
+                let not_ready = self.not_ready();
+                let mut button = ui.add_enabled(not_ready.is_none(), egui::Button::new("接続"));
+                if let Some(reason) = not_ready {
+                    button = button.on_disabled_hover_text(reason);
+                }
+                if button.clicked() {
                     let ctx = ui.ctx().clone();
                     self.start(&ctx);
                 }
             }
         });
+    }
+
+    fn source_ui(&mut self, ui: &mut egui::Ui) {
+        ui.strong("心拍数の取得元");
+        ui.add_enabled_ui(!self.running(), |ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.config.source, Source::Pulsoid, "Pulsoid");
+                ui.add_enabled_ui(cfg!(windows), |ui| {
+                    ui.radio_value(&mut self.config.source, Source::Ble, "BLE 心拍計")
+                        .on_disabled_hover_text("Windows でのみ使用できます");
+                });
+            });
+        });
+        if self.running() {
+            ui.weak("切り替えるには切断してください");
+        }
+        ui.add_space(4.0);
+        match self.config.source {
+            Source::Pulsoid => self.token_ui(ui),
+            Source::Ble => self.ble_ui(ui),
+        }
+    }
+
+    fn ble_ui(&mut self, ui: &mut egui::Ui) {
+        self.receive_ble_scan();
+        if self.ble_devices.is_none() && self.ble_scan.is_none() {
+            self.scan_ble(ui.ctx());
+        }
+
+        ui.strong("BLE 心拍計");
+        let running = self.running();
+        ui.horizontal(|ui| {
+            let selected = self
+                .config
+                .ble_device
+                .as_ref()
+                .map_or("選択してください", |d| d.name.as_str())
+                .to_owned();
+            ui.add_enabled_ui(!running, |ui| {
+                egui::ComboBox::from_id_salt("ble_device")
+                    .selected_text(selected)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for device in self.ble_devices.iter().flatten() {
+                            ui.selectable_value(
+                                &mut self.config.ble_device,
+                                Some(device.clone()),
+                                &device.name,
+                            );
+                        }
+                    });
+            });
+            let scanning = self.ble_scan.is_some();
+            if ui
+                .add_enabled(!scanning, egui::Button::new("更新"))
+                .clicked()
+            {
+                self.scan_ble(ui.ctx());
+            }
+        });
+        if self.ble_scan.is_some() {
+            ui.weak("検索中…");
+        } else if let Some(e) = &self.ble_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        } else if self.ble_devices.as_ref().is_some_and(Vec::is_empty) {
+            ui.weak("ペアリング済みの BLE デバイスがありません");
+        }
+        ui.weak("Windows の設定で心拍計をペアリングしてから選択してください");
     }
 
     fn token_ui(&mut self, ui: &mut egui::Ui) {
@@ -241,7 +400,7 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     self.status_ui(ui);
                     ui.separator();
-                    self.token_ui(ui);
+                    self.source_ui(ui);
                     ui.separator();
                     self.ports_ui(ui);
                     ui.separator();

@@ -14,3 +14,6 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 [profile.release]
 lto = "thin"
 strip = true
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections", "Storage_Streams"] }

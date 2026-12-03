@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub source: Source,
     pub token: String,
+    pub ble_device: Option<BleDevice>,
     pub osc: OscConfig,
 }
 
@@ -16,6 +18,20 @@ pub struct Config {
 pub struct OscConfig {
     pub ports: Vec<u16>,
     pub extra_params: ExtraParams,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    #[default]
+    Pulsoid,
+    Ble,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BleDevice {
+    pub id: String,
+    pub name: String,
 }
 
 /// 任意で追加送信するパラメーターの名前。空の項目は送信しない。

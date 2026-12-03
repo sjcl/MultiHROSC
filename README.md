@@ -1,12 +1,14 @@
 # MultiHROSC
 
-Pulsoid の WebSocket から心拍数を受信し、VRChat に OSC で送信するデスクトップアプリです。
+Pulsoid の WebSocket、またはペアリング済みの BLE 心拍計から心拍数を受信し、VRChat に OSC で送信するデスクトップアプリです。
 複数のポートを登録でき、同じ PC で動く複数の VRChat クライアントに同時に送信できます。
 
 ## 使い方
 
 1. `cargo run --release` で起動します。
-2. [Pulsoid](https://pulsoid.net/ui/keys) で `data:heart_rate:read` 権限のあるトークンを発行し、GUI に入力します（トークンの手動発行には Pulsoid の有料プランまたはトライアルが必要です）。
+2. 心拍数の取得元を選びます。
+   - Pulsoid: [Pulsoid](https://pulsoid.net/ui/keys) で `data:heart_rate:read` 権限のあるトークンを発行し、GUI に入力します（トークンの手動発行には Pulsoid の有料プランまたはトライアルが必要です）。
+   - BLE 心拍計: Windows の設定で心拍計をペアリングし、GUI の一覧から選びます。標準の Heart Rate Service に対応した機器が使えます（Windows のみ）。
 3. 送信先ポートを登録して「接続」を押します。
 4. VRChat 側で OSC を有効にします。
 
@@ -37,7 +39,7 @@ Pulsoid の WebSocket から心拍数を受信し、VRChat に OSC で送信す�
 
 ### 送信のタイミング
 
-値は受信時と 1 秒ごとに送信します。30 秒間受信がないときや切断時は `VRCOSC/Heartrate/Value` に 0、Bool に false を送信し、ほかの追加パラメーターは最後の値のままにします。
+値は受信時と 1 秒ごとに送信します。切断時はどちらの取得元でも自動で再接続します。30 秒間受信がないときや切断時は `VRCOSC/Heartrate/Value` に 0、Bool に false を送信し、ほかの追加パラメーターは最後の値のままにします。
 このアプリと VRCOSC の心拍数モジュールを同時に使うと値が競合するため、どちらか一方だけを使ってください。
 
 ## 設定ファイル

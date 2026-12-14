@@ -1,19 +1,18 @@
-//! 心拍数の受信と OSC 送信を行うバックグラウンドスレッド。
+//! 心拍数の受信と OSC 送信を行う非同期タスク。
 
 use std::{
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
+
+use tokio::{runtime::Handle, task::JoinHandle, time::MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::OscConfig,
     hrmonitor::{self, Sample, StateHandle},
     osc::OscSender,
-    source::{Connector, Error},
+    source::{Connector, Error, HeartRateSource},
 };
 
 /// 途中で起動した VRChat やアバター変更にも反映されるよう定期的に再送する。
@@ -40,23 +39,24 @@ pub struct Status {
 }
 
 pub struct Worker {
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     status: Arc<Mutex<Status>>,
     osc: Arc<Mutex<OscConfig>>,
     hrmonitor: Option<StateHandle>,
-    thread: JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 impl Worker {
     /// `hrmonitor` を渡すと、受信した心拍数をそのつど HRMonitor にも送る。
     pub fn start(
+        runtime: &Handle,
         connect: Connector,
         osc: OscConfig,
         hrmonitor: Option<hrmonitor::Sender>,
-        notify: impl Fn() + Send + 'static,
+        notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let sender = OscSender::new().map_err(|e| format!("UDP ソケットを開けません: {e}"))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = CancellationToken::new();
         let status = Arc::new(Mutex::new(Status {
             state: State::Connecting,
             bpm: None,
@@ -79,7 +79,7 @@ impl Worker {
             status,
             osc,
             hrmonitor: hrmonitor_state,
-            thread: thread::spawn(move || runner.run()),
+            task: runtime.spawn(runner.run()),
         })
     }
 
@@ -94,33 +94,41 @@ impl Worker {
         *lock(&self.osc) = config;
     }
 
+    /// 接続中・再接続待ちでもすぐに止まる。止まる前に心拍数なし (0) を送る。
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.cancel();
     }
 
+    #[cfg(test)]
     pub fn is_finished(&self) -> bool {
-        self.thread.is_finished()
+        self.task.is_finished()
+    }
+
+    /// 停止を要求し、終了を待つ。
+    pub async fn stop(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
     }
 }
 
 struct Runner<F> {
     connect: Connector,
     sender: OscSender,
-    stop: Arc<AtomicBool>,
+    stop: CancellationToken,
     status: Arc<Mutex<Status>>,
     osc: Arc<Mutex<OscConfig>>,
-    /// スレッドの終了とともに drop され、送信スレッドは残りを送ってから終わる。
+    /// タスクの終了とともに drop され、送信タスクは残りを送ってから終わる。
     hrmonitor: Option<hrmonitor::Sender>,
     notify: F,
 }
 
 impl<F: Fn()> Runner<F> {
-    fn run(&self) {
+    async fn run(self) {
         let mut backoff = Duration::from_secs(1);
-        while !self.stopped() {
+        while !self.stop.is_cancelled() {
             self.set_state(State::Connecting);
             let mut received = false;
-            let result = self.session(&mut received);
+            let result = self.session(&mut received).await;
             // 正常終了・切断のどちらでも、アバター側を心拍数なしに戻す。
             // 未受信なら戻す必要がなく、停止後に始まった別ワーカーの値も上書きしない。
             if received {
@@ -140,36 +148,57 @@ impl<F: Fn()> Runner<F> {
                         "{reason}（{}秒後に再接続）",
                         backoff.as_secs()
                     )));
-                    self.wait(backoff);
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff) => {}
+                        () = self.stop.cancelled() => break,
+                    }
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
         }
     }
 
-    fn session(&self, received: &mut bool) -> Result<(), Error> {
-        let mut source = (self.connect)()?;
+    /// 停止を要求されたら `Ok`。
+    async fn session(&self, received: &mut bool) -> Result<(), Error> {
+        let mut source = tokio::select! {
+            source = (self.connect)() => source?,
+            () = self.stop.cancelled() => return Ok(()),
+        };
         self.set_state(State::Connected);
+        let result = self.receive(source.as_mut(), received).await;
+        source.close().await;
+        result
+    }
 
+    async fn receive(
+        &self,
+        source: &mut dyn HeartRateSource,
+        received: &mut bool,
+    ) -> Result<(), Error> {
         let mut latest: Option<(u16, Instant)> = None;
-        let mut last_sent = Instant::now();
-        while !self.stopped() {
-            let new = source.poll()?;
-            if let Some(bpm) = new {
-                *received = true;
-                latest = Some((bpm, Instant::now()));
-                // 再送分ではなく、受信した値だけを受信時刻付きで送る。
-                if let Some(sender) = &self.hrmonitor {
-                    sender.send(Sample::now(bpm));
+        let mut resend = tokio::time::interval(RESEND_INTERVAL);
+        resend.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        resend.reset();
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => return Ok(()),
+                bpm = source.next() => {
+                    let bpm = bpm?;
+                    *received = true;
+                    latest = Some((bpm, Instant::now()));
+                    // 再送分ではなく、受信した値だけを受信時刻付きで送る。
+                    if let Some(sender) = &self.hrmonitor {
+                        sender.send(Sample::now(bpm));
+                    }
+                    self.publish(Some(bpm));
+                    resend.reset();
+                }
+                _ = resend.tick() => {
+                    latest = latest.filter(|(_, at)| at.elapsed() < STALE_AFTER);
+                    self.publish(latest.map(|(bpm, _)| bpm));
                 }
             }
-            if new.is_some() || last_sent.elapsed() >= RESEND_INTERVAL {
-                latest = latest.filter(|(_, at)| at.elapsed() < STALE_AFTER);
-                self.publish(latest.map(|(bpm, _)| bpm));
-                last_sent = Instant::now();
-            }
         }
-        Ok(())
     }
 
     fn publish(&self, bpm: Option<u16>) {
@@ -186,17 +215,6 @@ impl<F: Fn()> Runner<F> {
         lock(&self.status).state = state;
         (self.notify)();
     }
-
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    fn wait(&self, duration: Duration) {
-        let until = Instant::now() + duration;
-        while !self.stopped() && Instant::now() < until {
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -206,10 +224,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pulsoid, source::HeartRateSource};
+    use crate::pulsoid;
+    use futures_util::future::BoxFuture;
     use rosc::{OscPacket, OscType};
-    use std::net::{TcpListener, UdpSocket};
-    use tungstenite::Message;
+    use std::{
+        net::{TcpListener, UdpSocket},
+        thread,
+    };
+    use tokio::runtime::Runtime;
+    use tokio_tungstenite::tungstenite::{self, Message};
 
     fn wait_until(mut f: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(8);
@@ -262,9 +285,14 @@ mod tests {
             ..Default::default()
         };
         let connect: Connector = Box::new(move || {
-            Ok(Box::new(pulsoid::Client::connect(&url, "t")?) as Box<dyn HeartRateSource>)
+            let url = url.clone();
+            Box::pin(async move {
+                let client = pulsoid::Client::connect(&url, "t").await?;
+                Ok(Box::new(client) as Box<dyn HeartRateSource>)
+            })
         });
-        let worker = Worker::start(connect, osc.clone(), None, || {}).unwrap();
+        let rt = Runtime::new().unwrap();
+        let worker = Worker::start(rt.handle(), connect, osc.clone(), None, || {}).unwrap();
 
         for s in &sockets[..2] {
             expect(s, OscType::Int(85));
@@ -283,28 +311,47 @@ mod tests {
         wait_until(|| worker.is_finished());
     }
 
-    /// 決まった値を順に返す取得元。
-    struct Fake(Vec<Option<u16>>);
+    /// 決まった値を順に返し、その後は何も返さない取得元。
+    struct Fake(Vec<u16>);
 
     impl HeartRateSource for Fake {
-        fn poll(&mut self) -> Result<Option<u16>, Error> {
-            thread::sleep(Duration::from_millis(20));
-            Ok(if self.0.is_empty() {
-                None
-            } else {
-                self.0.remove(0)
+        fn next(&mut self) -> BoxFuture<'_, Result<u16, Error>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if self.0.is_empty() {
+                    std::future::pending().await
+                } else {
+                    Ok(self.0.remove(0))
+                }
             })
         }
+
+        fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn fake(values: Vec<u16>) -> Connector {
+        Box::new(move || {
+            let values = values.clone();
+            Box::pin(async move { Ok(Box::new(Fake(values)) as Box<dyn HeartRateSource>) })
+        })
     }
 
     /// 受信した値だけを受信時刻付きで 1 件ずつ送り、定期的な OSC 再送分は送らない。
     #[test]
     fn sends_received_values_to_hrmonitor() {
         let (host, rx) = hrmonitor::tests::json_server(vec![200, 200]);
-        let connect: Connector =
-            Box::new(|| Ok(Box::new(Fake(vec![Some(70), None, None, Some(75)])) as _));
-        let sender = hrmonitor::Sender::start(&host, "hrm_t", || {});
-        let worker = Worker::start(connect, OscConfig::default(), Some(sender), || {}).unwrap();
+        let rt = Runtime::new().unwrap();
+        let sender = hrmonitor::Sender::start(rt.handle(), &host, "hrm_t", || {});
+        let worker = Worker::start(
+            rt.handle(),
+            fake(vec![70, 75]),
+            OscConfig::default(),
+            Some(sender),
+            || {},
+        )
+        .unwrap();
         for want in [70, 75] {
             let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let samples = body["samples"].as_array().unwrap();
@@ -317,5 +364,19 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
         worker.request_stop();
         wait_until(|| worker.is_finished());
+    }
+
+    /// 接続中 (応答待ち) でも停止要求ですぐに止まる。
+    #[test]
+    fn stops_immediately_while_connecting() {
+        let connect: Connector = Box::new(|| Box::pin(std::future::pending()));
+        let rt = Runtime::new().unwrap();
+        let worker =
+            Worker::start(rt.handle(), connect, OscConfig::default(), None, || {}).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(worker.status().state, State::Connecting);
+        let start = Instant::now();
+        rt.block_on(worker.stop());
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

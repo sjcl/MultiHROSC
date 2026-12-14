@@ -1,18 +1,21 @@
 //! Pulsoid WebSocket (v2) クライアント。
 
-use std::{
-    io,
-    net::{TcpStream, ToSocketAddrs},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use serde::Deserialize;
-use tungstenite::{
-    Error as WsError, HandshakeError, Message, WebSocket,
-    client::IntoClientRequest,
-    handshake::client::Request,
-    http::{HeaderValue, Uri, header},
-    stream::MaybeTlsStream,
+use tokio::{
+    net::TcpStream,
+    time::{Instant, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        handshake::client::Request,
+        http::{HeaderValue, Uri, header},
+    },
 };
 
 use crate::source::{Error, HeartRateSource};
@@ -20,81 +23,84 @@ use crate::source::{Error, HeartRateSource};
 pub const URL: &str = "wss://dev.pulsoid.net/api/v2/data/real_time";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_AFTER: Duration = Duration::from_secs(30);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
 
 pub struct Client {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     last_received: Instant,
     pinged: bool,
 }
 
 impl Client {
-    pub fn connect(url: &str, token: &str) -> Result<Self, Error> {
+    pub async fn connect(url: &str, token: &str) -> Result<Self, Error> {
         let request = request(url, token)?;
-        let stream = connect_tcp(request.uri())?;
-
-        let (mut ws, _) = tungstenite::client_tls(request, stream).map_err(|e| match e {
-            HandshakeError::Failure(e) => handshake_error(e),
-            HandshakeError::Interrupted(_) => Error::Retry("接続がタイムアウトしました".into()),
-        })?;
-        match ws.get_mut() {
-            MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(POLL_INTERVAL)),
-            MaybeTlsStream::NativeTls(s) => s.get_ref().set_read_timeout(Some(POLL_INTERVAL)),
-            _ => Ok(()),
-        }
-        .map_err(io_error)?;
-
+        let ws = timeout(CONNECT_TIMEOUT, async {
+            let stream = connect_tcp(request.uri()).await?;
+            let (ws, _) =
+                tokio_tungstenite::client_async_tls_with_config(request, stream, None, None)
+                    .await
+                    .map_err(handshake_error)?;
+            Ok::<_, Error>(ws)
+        })
+        .await
+        .map_err(|_| Error::Retry("接続がタイムアウトしました".into()))??;
         Ok(Self {
             ws,
             last_received: Instant::now(),
             pinged: false,
         })
     }
-}
 
-impl HeartRateSource for Client {
-    fn poll(&mut self) -> Result<Option<u16>, Error> {
-        match self.ws.read() {
-            Ok(message) => {
-                self.last_received = Instant::now();
-                self.pinged = false;
-                match message {
-                    Message::Text(text) => return Ok(parse(&text)),
-                    Message::Close(_) => {
-                        return Err(Error::Retry("サーバーが接続を閉じました".into()));
+    async fn receive(&mut self) -> Result<u16, Error> {
+        let disconnected = |e: WsError| Error::Retry(format!("切断されました: {e}"));
+        loop {
+            // 無通信のまま切れた接続を検出する。
+            let idle_until = self.last_received + if self.pinged { DEAD_AFTER } else { PING_AFTER };
+            tokio::select! {
+                message = self.ws.next() => {
+                    let message = message
+                        .ok_or_else(|| Error::Retry("サーバーが接続を閉じました".into()))?
+                        .map_err(disconnected)?;
+                    self.last_received = Instant::now();
+                    self.pinged = false;
+                    match message {
+                        Message::Text(text) => {
+                            if let Some(bpm) = parse(&text) {
+                                return Ok(bpm);
+                            }
+                        }
+                        Message::Close(_) => {
+                            return Err(Error::Retry("サーバーが接続を閉じました".into()));
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                () = sleep_until(idle_until) => {
+                    if self.pinged {
+                        return Err(Error::Retry("サーバーからの応答がありません".into()));
+                    }
+                    self.pinged = true;
+                    self.ws
+                        .send(Message::Ping(Default::default()))
+                        .await
+                        .map_err(disconnected)?;
                 }
             }
-            Err(WsError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(Error::Retry(format!("切断されました: {e}"))),
         }
-
-        // 無通信のまま切れた接続を検出する。
-        let idle = self.last_received.elapsed();
-        if idle >= DEAD_AFTER {
-            return Err(Error::Retry("サーバーからの応答がありません".into()));
-        }
-        if idle >= PING_AFTER && !self.pinged {
-            self.ws
-                .send(Message::Ping(Default::default()))
-                .map_err(|e| Error::Retry(format!("切断されました: {e}")))?;
-            self.pinged = true;
-        }
-        Ok(None)
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        let _ = self.ws.close(None);
-        let _ = self.ws.flush();
+impl HeartRateSource for Client {
+    fn next(&mut self) -> BoxFuture<'_, Result<u16, Error>> {
+        Box::pin(self.receive())
+    }
+
+    fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let _ = timeout(CLOSE_TIMEOUT, self.ws.close(None)).await;
+        })
     }
 }
 
@@ -110,7 +116,7 @@ fn request(url: &str, token: &str) -> Result<Request, Error> {
     Ok(request)
 }
 
-fn connect_tcp(uri: &Uri) -> Result<TcpStream, Error> {
+async fn connect_tcp(uri: &Uri) -> Result<TcpStream, Error> {
     let host = uri
         .host()
         .ok_or_else(|| Error::Fatal("URL が不正です".into()))?;
@@ -120,26 +126,9 @@ fn connect_tcp(uri: &Uri) -> Result<TcpStream, Error> {
         80
     };
     let port = uri.port_u16().unwrap_or(default_port);
-
-    let mut last = io::Error::other("アドレスが見つかりません");
-    for addr in (host, port).to_socket_addrs().map_err(io_error)? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                // ハンドシェイク中のタイムアウト。完了後に読み取り側は短くする。
-                stream
-                    .set_read_timeout(Some(CONNECT_TIMEOUT))
-                    .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
-                    .map_err(io_error)?;
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(io_error(last))
-}
-
-fn io_error(e: io::Error) -> Error {
-    Error::Retry(format!("接続できません: {e}"))
+    TcpStream::connect((host, port))
+        .await
+        .map_err(|e| Error::Retry(format!("接続できません: {e}")))
 }
 
 fn handshake_error(e: WsError) -> Error {
@@ -178,6 +167,10 @@ mod tests {
         thread,
     };
 
+    fn block_on<T>(f: impl Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
     /// 受信したリクエストヘッダーをそのまま読み取り、`response` を返すサーバー。
     fn raw_server(response: &'static str) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -203,7 +196,7 @@ mod tests {
     fn raw_request_has_token_but_no_user_agent() {
         let (url, server) = raw_server("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         assert!(matches!(
-            Client::connect(&url, "secret"),
+            block_on(Client::connect(&url, "secret")),
             Err(Error::Fatal(_))
         ));
         let head = server.join().unwrap().to_lowercase();
@@ -215,7 +208,10 @@ mod tests {
     fn server_errors_are_retried() {
         let (url, server) =
             raw_server("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
-        assert!(matches!(Client::connect(&url, "t"), Err(Error::Retry(_))));
+        assert!(matches!(
+            block_on(Client::connect(&url, "t")),
+            Err(Error::Retry(_))
+        ));
         server.join().unwrap();
     }
 
@@ -223,7 +219,7 @@ mod tests {
     #[test]
     #[ignore = "ネットワーク接続が必要"]
     fn live_server_rejects_invalid_token() {
-        match Client::connect(URL, "invalid") {
+        match block_on(Client::connect(URL, "invalid")) {
             Err(Error::Fatal(e)) => println!("{e}"),
             Err(Error::Retry(e)) => panic!("{e}"),
             Ok(_) => panic!("unexpectedly connected"),

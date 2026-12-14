@@ -6,11 +6,14 @@ edition = "2024"
 [dependencies]
 dirs = "7.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "links", "wayland", "x11"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json"] }
 rosc = "0.11.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "native-tls"] }
-ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "json"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "time", "macros", "sync", "net"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "native-tls"] }
+tokio-util = "0.7.20"
 
 [profile.release]
 lto = "thin"
@@ -18,8 +21,6 @@ strip = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 btleplug = "0.13"
-futures-util = { version = "0.3", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 uuid = "1"
 
 [target."cfg(windows)".dependencies]

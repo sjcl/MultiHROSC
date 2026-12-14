@@ -19,12 +19,10 @@ use btleplug::{
     },
     platform::{Adapter, Manager, Peripheral},
 };
-use futures_util::{Stream, StreamExt};
-use tokio::{runtime::Runtime, time::timeout};
+use futures_util::{Stream, StreamExt, future::BoxFuture};
+use tokio::time::{sleep_until, timeout};
 
-use super::{
-    DEAD_AFTER, HEART_RATE_MEASUREMENT, HEART_RATE_SERVICE, POLL_INTERVAL, parse, runtime,
-};
+use super::{DEAD_AFTER, HEART_RATE_MEASUREMENT, HEART_RATE_SERVICE, parse};
 use crate::{
     config::BleDevice,
     source::{Error, HeartRateSource},
@@ -52,58 +50,55 @@ const NO_SERVICE: &str = if cfg!(target_os = "macos") {
     "Bluetooth サービス (bluetoothd) に接続できません"
 };
 
-pub fn devices() -> Result<Vec<BleDevice>, String> {
-    let rt = runtime().map_err(message)?;
-    rt.block_on(async {
-        let adapter = adapter().await.map_err(message)?;
-        let error = |e: btleplug::Error| format!("心拍計を検索できません: {e}");
+pub async fn devices() -> Result<Vec<BleDevice>, String> {
+    let adapter = adapter().await.map_err(message)?;
+    let error = |e: btleplug::Error| format!("心拍計を検索できません: {e}");
 
-        // 値は、心拍数サービスを持つと分かっているか。
-        let mut found: BTreeMap<String, (Peripheral, bool)> = BTreeMap::new();
-        let connected = adapter
-            .retrieve_peripherals(RetrievePeripheralsOptions {
-                identifiers: None,
-                services: Some(vec![HEART_RATE_SERVICE]),
-            })
-            .await
-            .unwrap_or_default();
-        for peripheral in connected {
-            found.insert(peripheral.id().to_string(), (peripheral, true));
-        }
+    // 値は、心拍数サービスを持つと分かっているか。
+    let mut found: BTreeMap<String, (Peripheral, bool)> = BTreeMap::new();
+    let connected = adapter
+        .retrieve_peripherals(RetrievePeripheralsOptions {
+            identifiers: None,
+            services: Some(vec![HEART_RATE_SERVICE]),
+        })
+        .await
+        .unwrap_or_default();
+    for peripheral in connected {
+        found.insert(peripheral.id().to_string(), (peripheral, true));
+    }
 
-        adapter
-            .start_scan(ScanFilter {
-                services: vec![HEART_RATE_SERVICE],
-            })
-            .await
-            .map_err(error)?;
-        tokio::time::sleep(SCAN_TIME).await;
-        let _ = adapter.stop_scan().await;
-        // Linux では検索で見つかったものに加え、BlueZ が知っているすべてのデバイスが返る。
-        for peripheral in adapter.peripherals().await.map_err(error)? {
-            found
-                .entry(peripheral.id().to_string())
-                .or_insert((peripheral, false));
-        }
+    adapter
+        .start_scan(ScanFilter {
+            services: vec![HEART_RATE_SERVICE],
+        })
+        .await
+        .map_err(error)?;
+    tokio::time::sleep(SCAN_TIME).await;
+    let _ = adapter.stop_scan().await;
+    // Linux では検索で見つかったものに加え、BlueZ が知っているすべてのデバイスが返る。
+    for peripheral in adapter.peripherals().await.map_err(error)? {
+        found
+            .entry(peripheral.id().to_string())
+            .or_insert((peripheral, false));
+    }
 
-        let mut devices = Vec::new();
-        for (id, (peripheral, heart_rate)) in found {
-            let properties = peripheral.properties().await.ok().flatten();
-            let heart_rate = heart_rate
-                || properties
-                    .as_ref()
-                    .is_some_and(|p| p.services.contains(&HEART_RATE_SERVICE));
-            if !heart_rate {
-                continue;
-            }
-            let name = properties
-                .and_then(|p| p.local_name.or(p.advertisement_name))
-                .unwrap_or_else(|| format!("名前なし ({id})"));
-            devices.push(BleDevice { id, name });
+    let mut devices = Vec::new();
+    for (id, (peripheral, heart_rate)) in found {
+        let properties = peripheral.properties().await.ok().flatten();
+        let heart_rate = heart_rate
+            || properties
+                .as_ref()
+                .is_some_and(|p| p.services.contains(&HEART_RATE_SERVICE));
+        if !heart_rate {
+            continue;
         }
-        devices.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(devices)
-    })
+        let name = properties
+            .and_then(|p| p.local_name.or(p.advertisement_name))
+            .unwrap_or_else(|| format!("名前なし ({id})"));
+        devices.push(BleDevice { id, name });
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
 }
 
 fn message(e: Error) -> String {
@@ -140,57 +135,105 @@ pub struct Client {
     peripheral: Peripheral,
     /// 自分で接続した場合だけ、終了時に切断する。
     connected_by_us: bool,
-    characteristic: Option<Characteristic>,
-    notifications: Option<BoxStream<ValueNotification>>,
-    events: Option<BoxStream<CentralEvent>>,
-    last_received: Instant,
-    /// 最後に drop する。BlueZ / CoreBluetooth との連絡を保持している。
+    characteristic: Characteristic,
+    notifications: BoxStream<ValueNotification>,
+    events: BoxStream<CentralEvent>,
+    last_received: tokio::time::Instant,
+    /// `close` 済みなら Drop で後片付けしない。
+    closed: bool,
+    /// BlueZ / CoreBluetooth との連絡を保持している。
     _adapter: Adapter,
-    rt: Runtime,
 }
 
 impl Client {
-    pub fn connect(id: &str) -> Result<Self, Error> {
-        let rt = runtime()?;
-        let (adapter, peripheral, connected_by_us, events) = rt.block_on(async {
-            let adapter = adapter().await?;
-            // 切断を取りこぼさないよう、接続前に購読しておく。
-            let events = adapter
-                .events()
-                .await
-                .map_err(|e| Error::Retry(format!("通知を登録できません: {e}")))?;
-            let peripheral = find(&adapter, id).await?;
-            if peripheral.is_connected().await.unwrap_or(false) {
-                return Ok((adapter, peripheral, false, events));
-            }
-            match timeout(CONNECT_TIMEOUT, peripheral.connect()).await {
-                Ok(Ok(())) => Ok((adapter, peripheral, true, events)),
-                _ => {
-                    // CoreBluetooth の接続要求は自然には期限切れにならないため、取り消す。
-                    let _ = timeout(DISCONNECT_TIMEOUT, peripheral.disconnect()).await;
-                    Err(Error::Retry(
-                        "心拍計に接続できません。電源と距離を確認してください".into(),
-                    ))
-                }
-            }
-        })?;
-
-        let mut client = Self {
+    pub async fn connect(id: String) -> Result<Self, Error> {
+        let adapter = adapter().await?;
+        // 切断を取りこぼさないよう、接続前に購読しておく。
+        let events = adapter
+            .events()
+            .await
+            .map_err(|e| Error::Retry(format!("通知を登録できません: {e}")))?;
+        let peripheral = find(&adapter, &id).await?;
+        let connected_by_us = !peripheral.is_connected().await.unwrap_or(false);
+        // 接続の途中で失敗・停止しても、自分で始めた接続は必ず切る。
+        let mut guard = DisconnectGuard(connected_by_us.then(|| peripheral.clone()));
+        if connected_by_us
+            && !matches!(
+                timeout(CONNECT_TIMEOUT, peripheral.connect()).await,
+                Ok(Ok(()))
+            )
+        {
+            // CoreBluetooth の接続要求は自然には期限切れにならないため、取り消す (guard の drop)。
+            return Err(Error::Retry(
+                "心拍計に接続できません。電源と距離を確認してください".into(),
+            ));
+        }
+        let (characteristic, notifications) = subscribe(&peripheral).await?;
+        guard.0 = None;
+        Ok(Self {
             peripheral,
             connected_by_us,
-            characteristic: None,
-            notifications: None,
-            events: Some(events),
-            last_received: Instant::now(),
+            characteristic,
+            notifications,
+            events,
+            last_received: tokio::time::Instant::now(),
+            closed: false,
             _adapter: adapter,
-            rt,
-        };
-        // ここで失敗しても、Drop で切断する。
-        let (characteristic, notifications) = client.rt.block_on(subscribe(&client.peripheral))?;
-        client.characteristic = Some(characteristic);
-        client.notifications = Some(notifications);
-        client.last_received = Instant::now();
-        Ok(client)
+        })
+    }
+
+    async fn receive(&mut self) -> Result<u16, Error> {
+        let id = self.peripheral.id();
+        loop {
+            tokio::select! {
+                notification = self.notifications.next() => match notification {
+                    Some(n) if n.uuid == HEART_RATE_MEASUREMENT => {
+                        self.last_received = tokio::time::Instant::now();
+                        if let Some(bpm) = parse(&n.value) {
+                            return Ok(bpm);
+                        }
+                    }
+                    Some(_) => {}
+                    None => return Err(Error::Retry("心拍計との接続が切れました".into())),
+                },
+                event = self.events.next() => match event {
+                    Some(CentralEvent::DeviceDisconnected(gone)) if gone == id => {
+                        return Err(Error::Retry("心拍計との接続が切れました".into()));
+                    }
+                    Some(_) => {}
+                    None => return Err(Error::Retry("心拍計との接続が切れました".into())),
+                },
+                () = sleep_until(self.last_received + DEAD_AFTER) => {
+                    return Err(Error::Retry("心拍計からのデータが途絶えました".into()));
+                }
+            }
+        }
+    }
+}
+
+/// 通知を止め、自分で接続していれば切断する。
+async fn release(peripheral: Peripheral, characteristic: Option<Characteristic>, disconnect: bool) {
+    let _ = timeout(DISCONNECT_TIMEOUT, async {
+        if let Some(c) = &characteristic {
+            let _ = peripheral.unsubscribe(c).await;
+        }
+        if disconnect {
+            let _ = peripheral.disconnect().await;
+        }
+    })
+    .await;
+}
+
+/// drop されたときに中身があれば切断する。async な後片付けは実行中のランタイムに任せる。
+struct DisconnectGuard(Option<Peripheral>);
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if let Some(peripheral) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(release(peripheral, None, true));
+        }
     }
 }
 
@@ -283,67 +326,31 @@ async fn subscribe(
 }
 
 impl HeartRateSource for Client {
-    fn poll(&mut self) -> Result<Option<u16>, Error> {
-        let (Some(notifications), Some(events)) = (&mut self.notifications, &mut self.events)
-        else {
-            return Err(Error::Retry("心拍計との接続が切れました".into()));
-        };
-        let id = self.peripheral.id();
-        let received = self.rt.block_on(async {
-            let deadline = tokio::time::sleep(POLL_INTERVAL);
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    notification = notifications.next() => match notification {
-                        Some(n) if n.uuid == HEART_RATE_MEASUREMENT => {
-                            return Ok(Some(parse(&n.value)));
-                        }
-                        Some(_) => {}
-                        None => return Err(()),
-                    },
-                    event = events.next() => match event {
-                        Some(CentralEvent::DeviceDisconnected(gone)) if gone == id => {
-                            return Err(());
-                        }
-                        Some(_) => {}
-                        None => return Err(()),
-                    },
-                    () = &mut deadline => return Ok(None),
-                }
-            }
-        });
-        match received {
-            Ok(Some(bpm)) => {
-                self.last_received = Instant::now();
-                Ok(bpm)
-            }
-            Ok(None) if self.last_received.elapsed() >= DEAD_AFTER => {
-                Err(Error::Retry("心拍計からのデータが途絶えました".into()))
-            }
-            Ok(None) => Ok(None),
-            Err(()) => Err(Error::Retry("心拍計との接続が切れました".into())),
-        }
+    fn next(&mut self) -> BoxFuture<'_, Result<u16, Error>> {
+        Box::pin(self.receive())
+    }
+
+    fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.closed = true;
+        let peripheral = self.peripheral.clone();
+        let characteristic = self.characteristic.clone();
+        let disconnect = self.connected_by_us;
+        Box::pin(release(peripheral, Some(characteristic), disconnect))
     }
 }
 
 impl Drop for Client {
+    /// `close` されずに drop された場合 (停止時の中断など) の後片付け。
     fn drop(&mut self) {
-        self.notifications = None;
-        self.events = None;
-        let peripheral = &self.peripheral;
-        let characteristic = self.characteristic.take();
-        let disconnect = self.connected_by_us;
-        self.rt.block_on(async {
-            let _ = timeout(DISCONNECT_TIMEOUT, async {
-                if let Some(c) = &characteristic {
-                    let _ = peripheral.unsubscribe(c).await;
-                }
-                if disconnect {
-                    let _ = peripheral.disconnect().await;
-                }
-            })
-            .await;
-        });
+        if !self.closed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(release(
+                self.peripheral.clone(),
+                Some(self.characteristic.clone()),
+                self.connected_by_us,
+            ));
+        }
     }
 }
 
@@ -355,7 +362,8 @@ mod tests {
     #[test]
     #[ignore = "Bluetooth が必要"]
     fn list_devices() {
-        for device in devices().unwrap() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for device in rt.block_on(devices()).unwrap() {
             println!("{} {}", device.name, device.id);
         }
     }
@@ -364,12 +372,14 @@ mod tests {
     #[test]
     #[ignore = "BLE 心拍計が必要"]
     fn connect_first_device() {
-        let device = devices().unwrap().remove(0);
-        match Client::connect(&device.id) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let device = rt.block_on(devices()).unwrap().remove(0);
+        match rt.block_on(Client::connect(device.id)) {
             Ok(mut client) => {
-                for _ in 0..25 {
-                    println!("{:?}", client.poll().map_err(|e| format!("{e:?}")));
+                for _ in 0..5 {
+                    println!("{:?}", rt.block_on(client.receive()));
                 }
+                rt.block_on(Box::new(client).close());
             }
             Err(e) => println!("{}: {e:?}", device.name),
         }

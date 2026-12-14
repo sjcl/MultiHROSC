@@ -1,4 +1,4 @@
-//! Pulsoid の受信と OSC 送信を行うバックグラウンドスレッド。
+//! 心拍数の受信と OSC 送信を行うバックグラウンドスレッド。
 
 use std::{
     sync::{
@@ -12,7 +12,7 @@ use std::{
 use crate::{
     config::OscConfig,
     osc::OscSender,
-    pulsoid::{Client, Error},
+    source::{Connector, Error},
 };
 
 /// 途中で起動した VRChat やアバター変更にも反映されるよう定期的に再送する。
@@ -45,8 +45,7 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(
-        url: String,
-        token: String,
+        connect: Connector,
         osc: OscConfig,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
@@ -59,8 +58,7 @@ impl Worker {
         }));
         let osc = Arc::new(Mutex::new(osc));
         let runner = Runner {
-            url,
-            token,
+            connect,
             sender,
             stop: stop.clone(),
             status: status.clone(),
@@ -94,8 +92,7 @@ impl Worker {
 }
 
 struct Runner<F> {
-    url: String,
-    token: String,
+    connect: Connector,
     sender: OscSender,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
@@ -137,13 +134,13 @@ impl<F: Fn()> Runner<F> {
     }
 
     fn session(&self, received: &mut bool) -> Result<(), Error> {
-        let mut client = Client::connect(&self.url, &self.token)?;
+        let mut source = (self.connect)()?;
         self.set_state(State::Connected);
 
         let mut latest: Option<(u16, Instant)> = None;
         let mut last_sent = Instant::now();
         while !self.stopped() {
-            let new = client.poll()?;
+            let new = source.poll()?;
             if let Some(bpm) = new {
                 *received = true;
                 latest = Some((bpm, Instant::now()));
@@ -154,7 +151,6 @@ impl<F: Fn()> Runner<F> {
                 last_sent = Instant::now();
             }
         }
-        client.close();
         Ok(())
     }
 
@@ -192,6 +188,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{pulsoid, source::HeartRateSource};
     use rosc::{OscPacket, OscType};
     use std::net::{TcpListener, UdpSocket};
     use tungstenite::Message;
@@ -246,7 +243,10 @@ mod tests {
             ports: ports[..2].to_vec(),
             ..Default::default()
         };
-        let worker = Worker::start(url, "t".into(), osc.clone(), || {}).unwrap();
+        let connect: Connector = Box::new(move || {
+            Ok(Box::new(pulsoid::Client::connect(&url, "t")?) as Box<dyn HeartRateSource>)
+        });
+        let worker = Worker::start(connect, osc.clone(), || {}).unwrap();
 
         for s in &sockets[..2] {
             expect(s, OscType::Int(85));

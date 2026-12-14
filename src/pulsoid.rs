@@ -15,19 +15,14 @@ use tungstenite::{
     stream::MaybeTlsStream,
 };
 
+use crate::source::{Error, HeartRateSource};
+
 pub const URL: &str = "wss://dev.pulsoid.net/api/v2/data/real_time";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PING_AFTER: Duration = Duration::from_secs(30);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
-
-#[derive(Debug)]
-pub enum Error {
-    /// トークン不正など、再試行しても直らないもの。
-    Fatal(String),
-    Retry(String),
-}
 
 pub struct Client {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
@@ -57,9 +52,10 @@ impl Client {
             pinged: false,
         })
     }
+}
 
-    /// 最大 `POLL_INTERVAL` 待ち、心拍数を受信していれば返す。
-    pub fn poll(&mut self) -> Result<Option<u16>, Error> {
+impl HeartRateSource for Client {
+    fn poll(&mut self) -> Result<Option<u16>, Error> {
         match self.ws.read() {
             Ok(message) => {
                 self.last_received = Instant::now();
@@ -93,8 +89,10 @@ impl Client {
         }
         Ok(None)
     }
+}
 
-    pub fn close(mut self) {
+impl Drop for Client {
+    fn drop(&mut self) {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
     }

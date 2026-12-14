@@ -16,5 +16,11 @@ ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no
 lto = "thin"
 strip = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+btleplug = "0.13"
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+uuid = "1"
+
 [target."cfg(windows)".dependencies]
 windows = { version = "0.101.0", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections", "Storage_Streams"] }

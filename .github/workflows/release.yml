@@ -42,6 +42,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Install BlueZ D-Bus headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
@@ -66,8 +70,56 @@ jobs:
             dist/*.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    name: build (macos-universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag matches Cargo.toml version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build (Apple Silicon + Intel)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/MultiHROSC \
+            target/aarch64-apple-darwin/release/multi-hr-osc \
+            target/x86_64-apple-darwin/release/multi-hr-osc
+          lipo -info dist/MultiHROSC
+
+      - name: Package
+        run: |
+          name="MultiHROSC-${GITHUB_REF_NAME}-macos-universal"
+          mkdir -p "dist/$name"
+          packaging/macos/bundle.sh "${GITHUB_REF_NAME#v}" dist/MultiHROSC "dist/$name"
+          cp README.md LICENSE "dist/$name/"
+          # ditto は zip でも署名と拡張属性を保つ。
+          (cd dist && ditto -c -k --keepParent "$name" "$name.zip")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: dist/*.zip
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

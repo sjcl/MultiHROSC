@@ -1,8 +1,8 @@
-//! ペアリング済み BLE 心拍計 (Heart Rate Service) からの受信。Windows のみ対応。
+//! Windows: ペアリング済み BLE 心拍計からの受信 (WinRT)。
 
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use windows::{
@@ -23,17 +23,14 @@ use windows::{
     core::{HSTRING, IInspectable, Ref},
 };
 
+use super::{DEAD_AFTER, POLL_INTERVAL, parse};
 use crate::{
     config::BleDevice,
     source::{Error, HeartRateSource},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
-/// 接続が残ったまま通知が止まった場合も、繋ぎ直して復旧を試みる。
-const DEAD_AFTER: Duration = Duration::from_secs(60);
-
 /// Windows でペアリング済みの BLE デバイス。心拍計以外も含む。
-pub fn paired_devices() -> Result<Vec<BleDevice>, String> {
+pub fn devices() -> Result<Vec<BleDevice>, String> {
     let find = || -> windows::core::Result<Vec<BleDevice>> {
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?;
         let mut devices = DeviceInformation::FindAllAsyncAqsFilter(&selector)?
@@ -199,45 +196,15 @@ impl Drop for Client {
     }
 }
 
-/// Heart Rate Measurement (0x2A37) を解析する。
-/// 皮膚との接触を検出できる機器で、接触していないときは `None` を返す。
-fn parse(data: &[u8]) -> Option<u16> {
-    let flags = *data.first()?;
-    let bpm = if flags & 0b1 == 0 {
-        u16::from(*data.get(1)?)
-    } else {
-        u16::from_le_bytes([*data.get(1)?, *data.get(2)?])
-    };
-    let contact_supported = flags & 0b100 != 0;
-    let contact_detected = flags & 0b010 != 0;
-    if contact_supported && !contact_detected {
-        return None;
-    }
-    (bpm > 0).then_some(bpm)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_heart_rate_measurement() {
-        assert_eq!(parse(&[0x00, 72]), Some(72));
-        // 16 bit 値と、後続の RR 間隔などのフィールド。
-        assert_eq!(parse(&[0x01, 0x2C, 0x01, 0xAA, 0xBB]), Some(300));
-        // 接触検出に対応し、接触している / していない。
-        assert_eq!(parse(&[0x06, 80]), Some(80));
-        assert_eq!(parse(&[0x04, 80]), None);
-        assert_eq!(parse(&[0x00, 0]), None);
-        assert_eq!(parse(&[0x01, 0x50]), None);
-        assert_eq!(parse(&[]), None);
-    }
-
     /// 実機の一覧取得。ペアリング済みデバイスを表示する。
     #[test]
     #[ignore = "Bluetooth が必要"]
-    fn list_paired_devices() {
-        for device in paired_devices().unwrap() {
+    fn list_devices() {
+        for device in devices().unwrap() {
             println!("{} {}", device.name, device.id);
         }
     }
@@ -246,7 +213,7 @@ mod tests {
     #[test]
     #[ignore = "ペアリング済みの BLE デバイスが必要"]
     fn connect_first_paired_device() {
-        let device = paired_devices().unwrap().remove(0);
+        let device = devices().unwrap().remove(0);
         match Client::connect(&device.id) {
             Ok(mut client) => {
                 for _ in 0..25 {

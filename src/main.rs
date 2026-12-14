@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod ble;
 mod config;
 mod hrmonitor;
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use config::{BleDevice, Config, Source};
+use config::{Autostart, BleDevice, Config, Source};
 use eframe::egui::{self, Color32, RichText};
 use source::{Connector, HeartRateSource};
 use worker::{State, Worker};
@@ -79,11 +80,23 @@ struct App {
     ble_devices: Option<Vec<BleDevice>>,
     ble_scan: Option<mpsc::Receiver<Result<Vec<BleDevice>, String>>>,
     ble_error: Option<String>,
+    /// 実際に登録されている自動起動の方法。`config.autostart` は登録が済むまで変えない。
+    autostart_applied: Autostart,
+    /// 登録・解除の処理中なら、その結果の受け取り口。
+    autostart_job: Option<mpsc::Receiver<Result<(), (Autostart, String)>>>,
+    autostart_error: Option<String>,
+    /// 自動起動されたときは、最初のフレームで自動的に接続する。
+    auto_connect: bool,
 }
 
 impl App {
     fn new(runtime: tokio::runtime::Runtime) -> Self {
         let (config, error) = Config::load();
+        let config_autostart = config.autostart;
+        // アプリを置き直していても自動起動が続くよう、登録内容を今の場所に合わせる。
+        let autostart_error = autostart::refresh(config.autostart)
+            .err()
+            .map(|e| format!("自動起動の設定を更新できませんでした: {e}"));
         Self {
             runtime,
             saved: config.clone(),
@@ -96,6 +109,10 @@ impl App {
             ble_devices: None,
             ble_scan: None,
             ble_error: None,
+            autostart_applied: config_autostart,
+            autostart_job: None,
+            autostart_error,
+            auto_connect: autostart::launched_by_autostart(),
         }
     }
 
@@ -494,6 +511,75 @@ impl App {
     }
 }
 
+impl App {
+    fn autostart_ui(&mut self, ui: &mut egui::Ui) {
+        self.receive_autostart_job();
+        ui.strong("自動起動");
+        let busy = self.autostart_job.is_some();
+        let mut selected = self.config.autostart;
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.radio_value(&mut selected, Autostart::Off, "オフ");
+            ui.radio_value(&mut selected, Autostart::Login, "ログイン時に起動");
+            ui.add_enabled_ui(autostart::STEAMVR_SUPPORTED, |ui| {
+                ui.radio_value(&mut selected, Autostart::SteamVr, "SteamVR と同時に起動")
+                    .on_disabled_hover_text("この OS の SteamVR には対応していません");
+            });
+        });
+        if selected != self.config.autostart {
+            self.switch_autostart(ui.ctx(), selected);
+        }
+        if busy {
+            ui.weak("設定中…");
+        } else if let Some(e) = &self.autostart_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        ui.weak("自動起動したときは、設定がそろっていれば自動で接続します");
+        if autostart::STEAMVR_SUPPORTED {
+            ui.weak(
+                "SteamVR の登録・解除のときに SteamVR が起動することがあります。\
+                 SteamVR の設定の「起動時のオーバーレイアプリ」でも切り替えられます",
+            );
+        }
+    }
+
+    /// SteamVR の登録は時間がかかるので、画面を止めないよう別のスレッドで行う。
+    fn switch_autostart(&mut self, ctx: &egui::Context, to: Autostart) {
+        let from = self.autostart_applied;
+        self.config.autostart = to;
+        self.autostart_error = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let _ = tx.send(autostart::switch(from, to));
+            ctx.request_repaint();
+        });
+        self.autostart_job = Some(rx);
+    }
+
+    fn receive_autostart_job(&mut self) {
+        let Some(rx) = &self.autostart_job else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err((
+                self.autostart_applied,
+                "自動起動の設定に失敗しました".into(),
+            )),
+        };
+        self.autostart_job = None;
+        match result {
+            Ok(()) => self.autostart_applied = self.config.autostart,
+            Err((actual, e)) => {
+                self.autostart_applied = actual;
+                self.config.autostart = actual;
+                self.autostart_error = Some(e);
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -507,8 +593,15 @@ impl eframe::App for App {
                     self.ports_ui(ui);
                     ui.separator();
                     self.params_ui(ui);
+                    ui.separator();
+                    self.autostart_ui(ui);
                 });
         });
+
+        if std::mem::take(&mut self.auto_connect) && self.not_ready().is_none() {
+            let ctx = ui.ctx().clone();
+            self.start(&ctx);
+        }
 
         // 入力途中の値を送信・保存しないよう、編集が終わってから反映する。
         if self.config != self.saved && !ui.ctx().egui_wants_keyboard_input() {

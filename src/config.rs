@@ -12,6 +12,19 @@ pub struct Config {
     pub ble_device: Option<BleDevice>,
     pub hrmonitor: HrMonitorConfig,
     pub osc: OscConfig,
+    pub autostart: Autostart,
+}
+
+/// 自動起動の方法。どれか 1 つだけ。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Autostart {
+    #[default]
+    Off,
+    /// OS へのログイン時。
+    Login,
+    /// SteamVR の起動時 (オーバーレイアプリとして登録)。
+    SteamVr,
 }
 
 /// BLE 心拍計の値を HRMonitor に送る設定。

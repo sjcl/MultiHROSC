@@ -9,9 +9,9 @@ Pulsoid の WebSocket、または BLE 心拍計から心拍数を受信し、VRC
 
 | OS | ファイル |
 | --- | --- |
-| Windows (x64) | `MultiHROSC-<版>-windows-x64.zip` の `MultiHROSC.exe` |
+| Windows (x64) | `MultiHROSC-<版>-windows-x64.zip` の `MultiHROSC.exe`（同じフォルダーの `openvr_api.dll` ごと展開） |
 | macOS (Apple Silicon / Intel) | `MultiHROSC-<版>-macos-universal.zip` の `MultiHROSC.app` |
-| Linux (x64) | `MultiHROSC-<版>-linux-x64.tar.gz` の `MultiHROSC`（`libdbus-1` と BlueZ が必要） |
+| Linux (x64) | `MultiHROSC-<版>-linux-x64.tar.gz` の `MultiHROSC`（`libdbus-1` と BlueZ が必要。`libopenvr_api.so` ごと展開） |
 
 ### macOS で初めて開くとき
 
@@ -84,7 +84,29 @@ BLE 心拍計を使うとき、受信した心拍数を [HRMonitor](https://hr.s
 - トークンが無効 (401) のときは送信を止めます。OSC 送信は続きます。
 - Pulsoid を取得元にしているときは送信しません（HRMonitor は Pulsoid から直接受け取れるため）。
 
+## 自動起動
+
+GUI の「自動起動」で、次のどれか 1 つを選べます。
+
+| 選択肢 | 動作 |
+| --- | --- |
+| オフ | 自動起動しません |
+| ログイン時に起動 | OS にログインしたときに起動します（Windows: レジストリの `Run`、macOS: LaunchAgent、Linux: `~/.config/autostart`） |
+| SteamVR と同時に起動 | SteamVR の起動時に起動します（Windows / Linux のみ） |
+
+自動起動したときは、取得元やトークンなどの設定がそろっていれば自動で接続します。
+アプリを別のフォルダーに移した場合も、一度手動で起動すれば登録先が新しい場所に更新されます。
+
+### SteamVR と同時に起動
+
+SteamVR にオーバーレイアプリとして登録し、自動起動をオンにします。SteamVR の設定の「起動時のオーバーレイアプリ」でも切り替えられます。
+
+- 登録には Valve の `openvr_api`（配布ファイルに同梱、BSD-3-Clause、`LICENSE-openvr.txt`）を使います。実行ファイルと同じフォルダーに置いたままにしてください。
+- SteamVR が起動していない状態で登録・解除すると、SteamVR が起動することがあります。
+- ソースからビルドした場合は、`packaging/openvr/fetch.sh` で `openvr_api` を取得し、実行ファイルと同じフォルダーに置いてください。
+
 ## 設定ファイル
 
 Windows では `%APPDATA%\MultiHROSC\config.json`、Linux では `~/.config/MultiHROSC/config.json`、macOS では `~/Library/Application Support/MultiHROSC/config.json` に保存します。
+SteamVR と同時に起動するときは、同じフォルダーに `multihrosc.vrmanifest` も置きます。
 トークンは暗号化せずに保存するため、このファイルを他人に渡さないでください。

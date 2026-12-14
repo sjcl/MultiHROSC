@@ -46,3 +46,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked
+      - name: Check macOS app bundle
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked
+          packaging/macos/bundle.sh 0.0.0 target/debug/multi-hr-osc "$RUNNER_TEMP"

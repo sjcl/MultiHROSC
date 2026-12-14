@@ -1,7 +1,10 @@
-//! macOS: CoreBluetooth 経由の BLE 心拍計からの受信。CoreBluetooth のラッパーとして `btleplug` を使う。
+//! Linux / macOS: `btleplug` 経由の BLE 心拍計からの受信。
+//! Linux では BlueZ (bluetoothd)、macOS では CoreBluetooth を使う。
 //!
-//! macOS には BLE デバイスのペアリング一覧が無く、デバイスはアドレスではなく
-//! Mac ごとの UUID で識別される。一覧は「他のアプリで接続中」と「検索で見つかった」心拍計を合わせたもの。
+//! 一覧は「BlueZ が知っている心拍計 (Linux。ペアリング済みを含む)」「他のアプリで接続中の心拍計」
+//! 「検索で見つかった心拍計」を合わせたもの。macOS には BLE のペアリング一覧が無く、
+//! デバイスはアドレスではなく Mac ごとの UUID で識別される。
+//! 保存する ID は `PeripheralId` の文字列表現 (Linux は BlueZ のオブジェクトパス、macOS は UUID)。
 
 use std::{
     collections::BTreeMap,
@@ -14,11 +17,10 @@ use btleplug::{
         Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _,
         RetrievePeripheralsOptions, ScanFilter, ValueNotification,
     },
-    platform::{Adapter, Manager, Peripheral, PeripheralId},
+    platform::{Adapter, Manager, Peripheral},
 };
 use futures_util::{Stream, StreamExt};
 use tokio::{runtime::Runtime, time::timeout};
-use uuid::Uuid;
 
 use super::{
     DEAD_AFTER, HEART_RATE_MEASUREMENT, HEART_RATE_SERVICE, POLL_INTERVAL, parse, runtime,
@@ -30,31 +32,43 @@ use crate::{
 
 /// 一覧取得時の検索時間。心拍計は通常 1 秒以内に見つかる。
 const SCAN_TIME: Duration = Duration::from_secs(4);
-/// 接続時、他のアプリで接続中でなく CoreBluetooth が覚えてもいないときに探す時間。
+/// 接続時、見つかっていないデバイスを探す時間。
 const FIND_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// 起動直後の CoreBluetooth は状態が Unknown なので、少し待つ。
 const POWER_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 他のアプリで接続中の心拍計と、検索で見つかった心拍計。
+const UNAVAILABLE: &str = if cfg!(target_os = "macos") {
+    "Bluetooth がオフか、このアプリに使用が許可されていません。\
+     システム設定の「プライバシーとセキュリティ」→「Bluetooth」を確認してください"
+} else {
+    "Bluetooth がオフになっています"
+};
+
+const NO_SERVICE: &str = if cfg!(target_os = "macos") {
+    "Bluetooth を使用できません"
+} else {
+    "Bluetooth サービス (bluetoothd) に接続できません"
+};
+
 pub fn devices() -> Result<Vec<BleDevice>, String> {
-    let rt = runtime().map_err(|e| format!("{e:?}"))?;
+    let rt = runtime().map_err(message)?;
     rt.block_on(async {
-        let adapter = adapter().await.map_err(|e| match e {
-            Error::Fatal(e) | Error::Retry(e) => e,
-        })?;
+        let adapter = adapter().await.map_err(message)?;
         let error = |e: btleplug::Error| format!("心拍計を検索できません: {e}");
-        let mut found = BTreeMap::new();
+
+        // 値は、心拍数サービスを持つと分かっているか。
+        let mut found: BTreeMap<String, (Peripheral, bool)> = BTreeMap::new();
         let connected = adapter
             .retrieve_peripherals(RetrievePeripheralsOptions {
                 identifiers: None,
                 services: Some(vec![HEART_RATE_SERVICE]),
             })
             .await
-            .map_err(error)?;
+            .unwrap_or_default();
         for peripheral in connected {
-            found.insert(peripheral.id(), peripheral);
+            found.insert(peripheral.id().to_string(), (peripheral, true));
         }
 
         adapter
@@ -65,34 +79,41 @@ pub fn devices() -> Result<Vec<BleDevice>, String> {
             .map_err(error)?;
         tokio::time::sleep(SCAN_TIME).await;
         let _ = adapter.stop_scan().await;
+        // Linux では検索で見つかったものに加え、BlueZ が知っているすべてのデバイスが返る。
         for peripheral in adapter.peripherals().await.map_err(error)? {
-            found.entry(peripheral.id()).or_insert(peripheral);
+            found
+                .entry(peripheral.id().to_string())
+                .or_insert((peripheral, false));
         }
 
         let mut devices = Vec::new();
-        for (id, peripheral) in found {
-            let id = uuid_of(&id);
+        for (id, (peripheral, heart_rate)) in found {
             let properties = peripheral.properties().await.ok().flatten();
+            let heart_rate = heart_rate
+                || properties
+                    .as_ref()
+                    .is_some_and(|p| p.services.contains(&HEART_RATE_SERVICE));
+            if !heart_rate {
+                continue;
+            }
             let name = properties
                 .and_then(|p| p.local_name.or(p.advertisement_name))
-                .unwrap_or_else(|| format!("名前なし ({})", &id.to_string()[..8]));
-            devices.push(BleDevice {
-                id: id.to_string(),
-                name,
-            });
+                .unwrap_or_else(|| format!("名前なし ({id})"));
+            devices.push(BleDevice { id, name });
         }
         devices.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(devices)
     })
 }
 
-fn uuid_of(id: &PeripheralId) -> Uuid {
-    // macOS の PeripheralId は UUID の表示形式で文字列化される。
-    id.to_string().parse().unwrap_or_default()
+fn message(e: Error) -> String {
+    match e {
+        Error::Fatal(e) | Error::Retry(e) => e,
+    }
 }
 
 async fn adapter() -> Result<Adapter, Error> {
-    let unavailable = |e: btleplug::Error| Error::Retry(format!("Bluetooth を使用できません: {e}"));
+    let unavailable = |e: btleplug::Error| Error::Retry(format!("{NO_SERVICE}: {e}"));
     let manager = Manager::new().await.map_err(unavailable)?;
     let adapter = manager
         .adapters()
@@ -108,13 +129,7 @@ async fn adapter() -> Result<Adapter, Error> {
             _ if start.elapsed() < POWER_TIMEOUT => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            _ => {
-                return Err(Error::Retry(
-                    "Bluetooth がオフか、このアプリに使用が許可されていません。\
-                     システム設定の「プライバシーとセキュリティ」→「Bluetooth」を確認してください"
-                        .into(),
-                ));
-            }
+            _ => return Err(Error::Retry(UNAVAILABLE.into())),
         }
     }
 }
@@ -123,32 +138,33 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 
 pub struct Client {
     peripheral: Peripheral,
+    /// 自分で接続した場合だけ、終了時に切断する。
+    connected_by_us: bool,
     characteristic: Option<Characteristic>,
     notifications: Option<BoxStream<ValueNotification>>,
     events: Option<BoxStream<CentralEvent>>,
     last_received: Instant,
-    /// 最後に drop する。CoreBluetooth との連絡を保持している。
+    /// 最後に drop する。BlueZ / CoreBluetooth との連絡を保持している。
     _adapter: Adapter,
     rt: Runtime,
 }
 
 impl Client {
     pub fn connect(id: &str) -> Result<Self, Error> {
-        let uuid: Uuid = id
-            .parse()
-            .map_err(|_| Error::Fatal("心拍計の ID が不正です。選び直してください".into()))?;
-        let id = PeripheralId::from(uuid);
         let rt = runtime()?;
-        let (adapter, peripheral, events) = rt.block_on(async {
+        let (adapter, peripheral, connected_by_us, events) = rt.block_on(async {
             let adapter = adapter().await?;
             // 切断を取りこぼさないよう、接続前に購読しておく。
             let events = adapter
                 .events()
                 .await
                 .map_err(|e| Error::Retry(format!("通知を登録できません: {e}")))?;
-            let peripheral = find(&adapter, &id).await?;
+            let peripheral = find(&adapter, id).await?;
+            if peripheral.is_connected().await.unwrap_or(false) {
+                return Ok((adapter, peripheral, false, events));
+            }
             match timeout(CONNECT_TIMEOUT, peripheral.connect()).await {
-                Ok(Ok(())) => Ok((adapter, peripheral, events)),
+                Ok(Ok(())) => Ok((adapter, peripheral, true, events)),
                 _ => {
                     // CoreBluetooth の接続要求は自然には期限切れにならないため、取り消す。
                     let _ = timeout(DISCONNECT_TIMEOUT, peripheral.disconnect()).await;
@@ -161,6 +177,7 @@ impl Client {
 
         let mut client = Self {
             peripheral,
+            connected_by_us,
             characteristic: None,
             notifications: None,
             events: Some(events),
@@ -177,18 +194,40 @@ impl Client {
     }
 }
 
-/// 他のアプリで接続中か、CoreBluetooth が覚えているデバイスを取り出す。無ければ検索する。
-async fn find(adapter: &Adapter, id: &PeripheralId) -> Result<Peripheral, Error> {
+/// 既知・接続中のデバイスから探し、無ければ検索する。
+async fn find(adapter: &Adapter, id: &str) -> Result<Peripheral, Error> {
     let not_found = || Error::Retry("心拍計が見つかりません。電源を入れて装着してください".into());
-    if let Ok(mut known) = adapter
+    let matches = |p: &Peripheral| p.id().to_string() == id;
+
+    // Linux では BlueZ が知っているデバイスすべて。macOS ではこのアプリで見つけたもの。
+    if let Ok(known) = adapter.peripherals().await
+        && let Some(p) = known.into_iter().find(matches)
+    {
+        return Ok(p);
+    }
+    // 他のアプリで接続中のもの。
+    if let Ok(connected) = adapter
         .retrieve_peripherals(RetrievePeripheralsOptions {
-            identifiers: Some(vec![id.clone()]),
-            services: None,
+            identifiers: None,
+            services: Some(vec![HEART_RATE_SERVICE]),
         })
         .await
-        && let Some(peripheral) = known.pop()
+        && let Some(p) = connected.into_iter().find(matches)
     {
-        return Ok(peripheral);
+        return Ok(p);
+    }
+    // macOS: 以前見つけたデバイスは、検索しなくても UUID で取り出せる。
+    #[cfg(target_os = "macos")]
+    if let Ok(uuid) = id.parse::<uuid::Uuid>()
+        && let Ok(known) = adapter
+            .retrieve_peripherals(RetrievePeripheralsOptions {
+                identifiers: Some(vec![btleplug::platform::PeripheralId::from(uuid)]),
+                services: None,
+            })
+            .await
+        && let Some(p) = known.into_iter().find(matches)
+    {
+        return Ok(p);
     }
 
     let mut events = adapter.events().await.map_err(|_| not_found())?;
@@ -199,15 +238,12 @@ async fn find(adapter: &Adapter, id: &PeripheralId) -> Result<Peripheral, Error>
         .await
         .map_err(|_| not_found())?;
     let found = timeout(FIND_TIMEOUT, async {
-        if let Ok(peripheral) = adapter.peripheral(id).await {
-            return Some(peripheral);
-        }
         while let Some(event) = events.next().await {
             if let CentralEvent::DeviceDiscovered(found) | CentralEvent::DeviceUpdated(found) =
                 event
-                && found == *id
+                && found.to_string() == id
             {
-                return adapter.peripheral(id).await.ok();
+                return adapter.peripheral(&found).await.ok();
             }
         }
         None
@@ -296,12 +332,15 @@ impl Drop for Client {
         self.events = None;
         let peripheral = &self.peripheral;
         let characteristic = self.characteristic.take();
+        let disconnect = self.connected_by_us;
         self.rt.block_on(async {
             let _ = timeout(DISCONNECT_TIMEOUT, async {
                 if let Some(c) = &characteristic {
                     let _ = peripheral.unsubscribe(c).await;
                 }
-                let _ = peripheral.disconnect().await;
+                if disconnect {
+                    let _ = peripheral.disconnect().await;
+                }
             })
             .await;
         });
@@ -312,7 +351,7 @@ impl Drop for Client {
 mod tests {
     use super::*;
 
-    /// 実機での検索。Bluetooth の使用許可が必要。
+    /// 実機での検索。macOS では Bluetooth の使用許可が必要。
     #[test]
     #[ignore = "Bluetooth が必要"]
     fn list_devices() {

@@ -1,23 +1,17 @@
 //! BLE 心拍計 (Heart Rate Service) からの受信。
 //!
-//! OS ごとに個別に実装する。
-//! - Windows: WinRT (`windows`)。ペアリング済みデバイスから選ぶ。
-//! - Linux: BlueZ 公式の `bluer`。ペアリング済み、または心拍数サービスを持つ既知のデバイスから選ぶ。
-//! - macOS: CoreBluetooth (`btleplug`)。macOS には BLE のペアリング一覧が無いため、検索して選ぶ。
+//! - Windows: WinRT (`windows`) を直接使う。ペアリング済みデバイスから選ぶ。
+//! - Linux / macOS: `btleplug` (BlueZ / CoreBluetooth) の共通実装。検索して選ぶ。
 
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod btle;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
-pub use linux::{Client, devices};
-#[cfg(target_os = "macos")]
-pub use macos::{Client, devices};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use btle::{Client, devices};
 #[cfg(windows)]
 pub use windows::{Client, devices};
 
@@ -41,14 +35,14 @@ pub const HINT: &str = if cfg!(windows) {
 } else if cfg!(target_os = "macos") {
     "心拍計を装着して「更新」で検索してください。初回は Bluetooth の使用許可が必要です"
 } else {
-    "心拍計の電源を入れ、Bluetooth の設定 (bluetoothctl など) でペアリングしてから選択してください"
+    "心拍計を装着して「更新」で検索してください。ペアリング済みの心拍計も表示されます"
 };
 
 /// 一覧が空のときの表示。
-pub const EMPTY: &str = if cfg!(target_os = "macos") {
-    "心拍計が見つかりません"
-} else {
+pub const EMPTY: &str = if cfg!(windows) {
     "ペアリング済みの BLE デバイスがありません"
+} else {
+    "心拍計が見つかりません"
 };
 
 /// Heart Rate Measurement (0x2A37) を解析する。
@@ -68,8 +62,8 @@ fn parse(data: &[u8]) -> Option<u16> {
     (bpm > 0).then_some(bpm)
 }
 
-/// async な実装 (Linux / macOS) を同期の [`crate::source::HeartRateSource`] として使うためのランタイム。
-/// D-Bus / CoreBluetooth のイベントを `poll` の合間にも処理できるよう、専用のスレッドで動かす。
+/// async な `btleplug` (Linux / macOS) を同期の [`crate::source::HeartRateSource`] として使うためのランタイム。
+/// BlueZ / CoreBluetooth のイベントを `poll` の合間にも処理できるよう、専用のスレッドで動かす。
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn runtime() -> Result<tokio::runtime::Runtime, crate::source::Error> {
     tokio::runtime::Builder::new_multi_thread()

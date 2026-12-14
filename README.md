@@ -1,14 +1,19 @@
 # MultiHROSC
 
-Pulsoid の WebSocket、またはペアリング済みの BLE 心拍計から心拍数を受信し、VRChat に OSC で送信するデスクトップアプリです。
+Pulsoid の WebSocket、または BLE 心拍計から心拍数を受信し、VRChat に OSC で送信するデスクトップアプリです。
 複数のポートを登録でき、同じ PC で動く複数の VRChat クライアントに同時に送信できます。
 
 ## 使い方
 
+Linux でソースからビルドするときは `libdbus-1-dev` と `pkg-config`（Debian / Ubuntu の場合）が必要です。
+
 1. `cargo run --release` で起動します。
 2. 心拍数の取得元を選びます。
    - Pulsoid: [Pulsoid](https://pulsoid.net/ui/keys) で `data:heart_rate:read` 権限のあるトークンを発行し、GUI に入力します（トークンの手動発行には Pulsoid の有料プランまたはトライアルが必要です）。
-   - BLE 心拍計: Windows の設定で心拍計をペアリングし、GUI の一覧から選びます。標準の Heart Rate Service に対応した機器が使えます（Windows のみ）。
+   - BLE 心拍計: 標準の Heart Rate Service に対応した機器が使えます。Windows / Linux / macOS に対応しています。
+     - Windows: Windows の設定で心拍計をペアリングし、GUI の一覧から選びます。
+     - Linux: BlueZ (`bluetoothd`) が必要です。心拍計を装着して「更新」を押すと、見つかった心拍計とペアリング済みの心拍計が一覧に出ます。
+     - macOS: 心拍計を装着して「更新」を押し、見つかった心拍計を選びます。初回は Bluetooth の使用許可を求められます。
 3. 送信先ポートを登録して「接続」を押します。
 4. VRChat 側で OSC を有効にします。
 
@@ -57,5 +62,5 @@ BLE 心拍計を使うとき、受信した心拍数を [HRMonitor](https://hr.s
 
 ## 設定ファイル
 
-Windows では `%APPDATA%\MultiHROSC\config.json` に保存します。
+Windows では `%APPDATA%\MultiHROSC\config.json`、Linux では `~/.config/MultiHROSC/config.json`、macOS では `~/Library/Application Support/MultiHROSC/config.json` に保存します。
 トークンは暗号化せずに保存するため、このファイルを他人に渡さないでください。

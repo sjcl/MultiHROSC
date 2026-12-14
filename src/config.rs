@@ -10,7 +10,28 @@ pub struct Config {
     pub source: Source,
     pub token: String,
     pub ble_device: Option<BleDevice>,
+    pub hrmonitor: HrMonitorConfig,
     pub osc: OscConfig,
+}
+
+/// BLE 心拍計の値を HRMonitor に送る設定。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HrMonitorConfig {
+    pub enabled: bool,
+    pub host: String,
+    /// `hrm_` で始まる ingest トークン。
+    pub token: String,
+}
+
+impl Default for HrMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: crate::hrmonitor::DEFAULT_HOST.into(),
+            token: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

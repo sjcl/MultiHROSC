@@ -3,6 +3,7 @@
 #[cfg(windows)]
 mod ble;
 mod config;
+mod hrmonitor;
 mod osc;
 mod pulsoid;
 mod source;
@@ -66,6 +67,7 @@ struct App {
     saved: Config,
     new_port: String,
     show_token: bool,
+    show_hrmonitor_token: bool,
     worker: Option<Worker>,
     error: Option<String>,
     /// `None` は未取得。
@@ -82,6 +84,7 @@ impl App {
             config,
             new_port: String::new(),
             show_token: false,
+            show_hrmonitor_token: false,
             worker: None,
             error,
             ble_devices: None,
@@ -104,6 +107,12 @@ impl App {
                 Some("トークンを入力してください")
             }
             Source::Ble if self.config.ble_device.is_none() => Some("心拍計を選択してください"),
+            Source::Ble
+                if self.config.hrmonitor.enabled
+                    && self.config.hrmonitor.token.trim().is_empty() =>
+            {
+                Some("HRMonitor のトークンを入力してください")
+            }
             _ => None,
         }
     }
@@ -187,9 +196,10 @@ impl App {
     fn start(&mut self, ctx: &egui::Context) {
         self.error = None;
         self.save();
+        let hrmonitor = self.hrmonitor_sender(ctx);
         let ctx = ctx.clone();
         let started = self.connector().and_then(|connect| {
-            Worker::start(connect, self.config.osc.clone(), move || {
+            Worker::start(connect, self.config.osc.clone(), hrmonitor, move || {
                 ctx.request_repaint()
             })
         });
@@ -197,6 +207,20 @@ impl App {
             Ok(worker) => self.worker = Some(worker),
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// BLE 心拍計の値だけを送る。Pulsoid の値は HRMonitor が Pulsoid から直接受け取れるため送らない。
+    fn hrmonitor_sender(&self, ctx: &egui::Context) -> Option<hrmonitor::Sender> {
+        let config = &self.config.hrmonitor;
+        if self.config.source != Source::Ble || !config.enabled {
+            return None;
+        }
+        let ctx = ctx.clone();
+        Some(hrmonitor::Sender::start(
+            &config.host,
+            &config.token,
+            move || ctx.request_repaint(),
+        ))
     }
 
     fn status_ui(&mut self, ui: &mut egui::Ui) {
@@ -221,6 +245,18 @@ impl App {
             };
             if let Some(e) = status.as_ref().and_then(|s| s.osc_error.as_ref()) {
                 ui.colored_label(red, format!("OSC 送信エラー: {e}"));
+            }
+            match status.as_ref().and_then(|s| s.hrmonitor.as_ref()) {
+                None | Some(hrmonitor::State::Idle) => {}
+                Some(hrmonitor::State::Ok) => {
+                    ui.label("HRMonitor に送信中");
+                }
+                Some(hrmonitor::State::Retrying(e)) => {
+                    ui.colored_label(warn, format!("HRMonitor: {e}"));
+                }
+                Some(hrmonitor::State::Failed(e)) => {
+                    ui.colored_label(red, format!("HRMonitor への送信を停止しました: {e}"));
+                }
             }
             if let Some(e) = &self.error {
                 ui.colored_label(red, e);
@@ -313,6 +349,51 @@ impl App {
             ui.weak("ペアリング済みの BLE デバイスがありません");
         }
         ui.weak("Windows の設定で心拍計をペアリングしてから選択してください");
+        ui.add_space(4.0);
+        self.hrmonitor_ui(ui);
+    }
+
+    fn hrmonitor_ui(&mut self, ui: &mut egui::Ui) {
+        let config = &mut self.config.hrmonitor;
+        ui.checkbox(&mut config.enabled, "HRMonitor に送信");
+        if !config.enabled {
+            return;
+        }
+        egui::Grid::new("hrmonitor").num_columns(2).show(ui, |ui| {
+            ui.label("ホスト");
+            ui.add(
+                egui::TextEdit::singleline(&mut config.host)
+                    .hint_text(hrmonitor::DEFAULT_HOST)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.end_row();
+            ui.label("トークン");
+            ui.add(
+                egui::TextEdit::singleline(&mut config.token)
+                    .password(!self.show_hrmonitor_token)
+                    .hint_text("hrm_...")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_hrmonitor_token, "表示");
+            let host = config.host.trim().trim_end_matches('/');
+            let host = if host.is_empty() {
+                hrmonitor::DEFAULT_HOST
+            } else {
+                host
+            };
+            let settings = if host.contains("://") {
+                format!("{host}/settings")
+            } else {
+                format!("https://{host}/settings")
+            };
+            ui.hyperlink_to("トークンを発行", settings);
+        });
+        if self.worker.is_some() {
+            ui.weak("HRMonitor の設定の変更は再接続後に反映されます");
+        }
     }
 
     fn token_ui(&mut self, ui: &mut egui::Ui) {

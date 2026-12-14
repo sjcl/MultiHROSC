@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod ble;
 mod config;
 mod hrmonitor;
@@ -126,7 +125,7 @@ impl App {
                     Ok(Box::new(client) as Box<dyn HeartRateSource>)
                 }))
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Source::Ble => {
                 let id = self
                     .config
@@ -139,23 +138,23 @@ impl App {
                     Ok(Box::new(ble::Client::connect(&id)?) as Box<dyn HeartRateSource>)
                 }))
             }
-            #[cfg(not(windows))]
-            Source::Ble => Err("BLE 心拍計は Windows でのみ使用できます".into()),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            Source::Ble => Err("BLE 心拍計はこの OS では使用できません".into()),
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn scan_ble(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(ble::paired_devices());
+            let _ = tx.send(ble::devices());
             ctx.request_repaint();
         });
         self.ble_scan = Some(rx);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     fn scan_ble(&mut self, _ctx: &egui::Context) {
         self.ble_devices = Some(Vec::new());
     }
@@ -288,10 +287,13 @@ impl App {
         ui.add_enabled_ui(!self.running(), |ui| {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.config.source, Source::Pulsoid, "Pulsoid");
-                ui.add_enabled_ui(cfg!(windows), |ui| {
-                    ui.radio_value(&mut self.config.source, Source::Ble, "BLE 心拍計")
-                        .on_disabled_hover_text("Windows でのみ使用できます");
-                });
+                ui.add_enabled_ui(
+                    cfg!(any(windows, target_os = "linux", target_os = "macos")),
+                    |ui| {
+                        ui.radio_value(&mut self.config.source, Source::Ble, "BLE 心拍計")
+                            .on_disabled_hover_text("この OS では使用できません");
+                    },
+                );
             });
         });
         if self.running() {
@@ -346,9 +348,9 @@ impl App {
         } else if let Some(e) = &self.ble_error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         } else if self.ble_devices.as_ref().is_some_and(Vec::is_empty) {
-            ui.weak("ペアリング済みの BLE デバイスがありません");
+            ui.weak(ble::EMPTY);
         }
-        ui.weak("Windows の設定で心拍計をペアリングしてから選択してください");
+        ui.weak(ble::HINT);
         ui.add_space(4.0);
         self.hrmonitor_ui(ui);
     }

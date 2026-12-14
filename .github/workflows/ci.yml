@@ -32,8 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # BLE (src/ble.rs) は Windows でのみビルドされるため両方で確認する。
-        os: [ubuntu-latest, windows-latest]
+        # BLE (src/ble/) は OS ごとに別の実装なので、すべての OS で確認する。
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -41,5 +41,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install BlueZ D-Bus headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo clippy --all-targets --locked
       - run: cargo test --locked

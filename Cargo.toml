@@ -24,4 +24,7 @@ btleplug = "0.13"
 uuid = "1"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.101.0", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections", "Storage_Streams"] }
+windows = { version = "0.101.0", features = ["Devices_Bluetooth", "Devices_Bluetooth_GenericAttributeProfile", "Devices_Enumeration", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Registry"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+libloading = "0.9.1"

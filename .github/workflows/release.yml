@@ -55,9 +55,11 @@ jobs:
           mkdir -p "dist/$name"
           cp README.md LICENSE "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            packaging/openvr/fetch.sh windows "dist/$name"
             cp "target/${{ matrix.target }}/release/multi-hr-osc.exe" "dist/$name/MultiHROSC.exe"
             (cd dist && 7z a "$name.zip" "$name" >/dev/null)
           else
+            packaging/openvr/fetch.sh linux "dist/$name"
             cp "target/${{ matrix.target }}/release/multi-hr-osc" "dist/$name/MultiHROSC"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
           fi

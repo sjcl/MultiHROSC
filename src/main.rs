@@ -10,8 +10,7 @@ mod worker;
 
 use std::{
     sync::{Arc, mpsc},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use config::{BleDevice, Config, Source};
@@ -33,7 +32,13 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            // 心拍数の受信・OSC 送信・HRMonitor への送信はすべてこのランタイムで動かす。
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("multihrosc-worker")
+                .enable_all()
+                .build()?;
+            Ok(Box::new(App::new(runtime)))
         }),
     )
 }
@@ -62,6 +67,7 @@ fn install_japanese_font(ctx: &egui::Context) {
 }
 
 struct App {
+    runtime: tokio::runtime::Runtime,
     config: Config,
     saved: Config,
     new_port: String,
@@ -76,9 +82,10 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(runtime: tokio::runtime::Runtime) -> Self {
         let (config, error) = Config::load();
         Self {
+            runtime,
             saved: config.clone(),
             config,
             new_port: String::new(),
@@ -121,8 +128,11 @@ impl App {
             Source::Pulsoid => {
                 let token = self.config.token.trim().to_owned();
                 Ok(Box::new(move || {
-                    let client = pulsoid::Client::connect(pulsoid::URL, &token)?;
-                    Ok(Box::new(client) as Box<dyn HeartRateSource>)
+                    let token = token.clone();
+                    Box::pin(async move {
+                        let client = pulsoid::Client::connect(pulsoid::URL, &token).await?;
+                        Ok(Box::new(client) as Box<dyn HeartRateSource>)
+                    })
                 }))
             }
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -135,7 +145,11 @@ impl App {
                     .id
                     .clone();
                 Ok(Box::new(move || {
-                    Ok(Box::new(ble::Client::connect(&id)?) as Box<dyn HeartRateSource>)
+                    let id = id.clone();
+                    Box::pin(async move {
+                        let client = ble::Client::connect(id).await?;
+                        Ok(Box::new(client) as Box<dyn HeartRateSource>)
+                    })
                 }))
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -147,8 +161,8 @@ impl App {
     fn scan_ble(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(ble::devices());
+        self.runtime.spawn(async move {
+            let _ = tx.send(ble::devices().await);
             ctx.request_repaint();
         });
         self.ble_scan = Some(rx);
@@ -198,9 +212,13 @@ impl App {
         let hrmonitor = self.hrmonitor_sender(ctx);
         let ctx = ctx.clone();
         let started = self.connector().and_then(|connect| {
-            Worker::start(connect, self.config.osc.clone(), hrmonitor, move || {
-                ctx.request_repaint()
-            })
+            Worker::start(
+                self.runtime.handle(),
+                connect,
+                self.config.osc.clone(),
+                hrmonitor,
+                move || ctx.request_repaint(),
+            )
         });
         match started {
             Ok(worker) => self.worker = Some(worker),
@@ -216,6 +234,7 @@ impl App {
         }
         let ctx = ctx.clone();
         Some(hrmonitor::Sender::start(
+            self.runtime.handle(),
             &config.host,
             &config.token,
             move || ctx.request_repaint(),
@@ -503,12 +522,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save();
         if let Some(worker) = self.worker.take() {
-            worker.request_stop();
-            // 心拍数なし (0) の送信を待つ。接続試行中なら待ちきらずに終了する。
-            let end = Instant::now() + Duration::from_secs(1);
-            while !worker.is_finished() && Instant::now() < end {
-                thread::sleep(Duration::from_millis(20));
-            }
+            // 心拍数なし (0) の送信と切断を待つ。応答しない心拍計などで長引くなら待ちきらずに終了する。
+            let _ = self
+                .runtime
+                .block_on(tokio::time::timeout(Duration::from_secs(3), worker.stop()));
         }
     }
 }

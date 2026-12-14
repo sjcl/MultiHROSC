@@ -15,8 +15,6 @@ pub use btle::{Client, devices};
 #[cfg(windows)]
 pub use windows::{Client, devices};
 
-/// `poll` が 1 回に待つ最大時間。
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// 接続が残ったまま通知が止まった場合も、繋ぎ直して復旧を試みる。
 const DEAD_AFTER: Duration = Duration::from_secs(60);
 
@@ -60,17 +58,6 @@ fn parse(data: &[u8]) -> Option<u16> {
         return None;
     }
     (bpm > 0).then_some(bpm)
-}
-
-/// async な `btleplug` (Linux / macOS) を同期の [`crate::source::HeartRateSource`] として使うためのランタイム。
-/// BlueZ / CoreBluetooth のイベントを `poll` の合間にも処理できるよう、専用のスレッドで動かす。
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn runtime() -> Result<tokio::runtime::Runtime, crate::source::Error> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .map_err(|e| crate::source::Error::Retry(format!("非同期ランタイムを起動できません: {e}")))
 }
 
 #[cfg(test)]

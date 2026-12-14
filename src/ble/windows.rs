@@ -1,8 +1,9 @@
 //! Windows: ペアリング済み BLE 心拍計からの受信 (WinRT)。
 
-use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
-    time::Instant,
+use futures_util::future::BoxFuture;
+use tokio::{
+    sync::mpsc::{self, UnboundedReceiver},
+    time::{Instant, timeout_at},
 };
 
 use windows::{
@@ -23,14 +24,20 @@ use windows::{
     core::{HSTRING, IInspectable, Ref},
 };
 
-use super::{DEAD_AFTER, POLL_INTERVAL, parse};
+use super::{DEAD_AFTER, parse};
 use crate::{
     config::BleDevice,
     source::{Error, HeartRateSource},
 };
 
 /// Windows でペアリング済みの BLE デバイス。心拍計以外も含む。
-pub fn devices() -> Result<Vec<BleDevice>, String> {
+pub async fn devices() -> Result<Vec<BleDevice>, String> {
+    tokio::task::spawn_blocking(devices_blocking)
+        .await
+        .map_err(|e| format!("Bluetooth デバイスを取得できません: {e}"))?
+}
+
+fn devices_blocking() -> Result<Vec<BleDevice>, String> {
     let find = || -> windows::core::Result<Vec<BleDevice>> {
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)?;
         let mut devices = DeviceInformation::FindAllAsyncAqsFilter(&selector)?
@@ -60,12 +67,20 @@ pub struct Client {
     characteristic: GattCharacteristic,
     value_token: i64,
     status_token: i64,
-    events: Receiver<Event>,
+    events: UnboundedReceiver<Event>,
     last_received: Instant,
 }
 
 impl Client {
-    pub fn connect(id: &str) -> Result<Self, Error> {
+    /// WinRT の呼び出しは待ち合わせを伴うため、ブロッキング用のスレッドで接続する。
+    /// 待っている間に停止された場合も、接続が済んだ時点で drop され、切断される。
+    pub async fn connect(id: String) -> Result<Self, Error> {
+        tokio::task::spawn_blocking(move || Self::connect_blocking(&id))
+            .await
+            .map_err(|e| Error::Retry(format!("心拍計に接続できません: {e}")))?
+    }
+
+    fn connect_blocking(id: &str) -> Result<Self, Error> {
         let retry = |what: &str| {
             let what = what.to_owned();
             move |e: windows::core::Error| Error::Retry(format!("{what}: {}", e.message()))
@@ -108,7 +123,7 @@ impl Client {
             .and_then(|c| c.into_iter().next())
             .ok_or_else(|| Error::Fatal("心拍数の測定値を取得できないデバイスです".into()))?;
 
-        let (tx, events) = mpsc::channel();
+        let (tx, events) = mpsc::unbounded_channel();
         let value_tx = tx.clone();
         let value_token = characteristic
             .ValueChanged(&TypedEventHandler::new(
@@ -159,21 +174,35 @@ impl Client {
     }
 }
 
-impl HeartRateSource for Client {
-    fn poll(&mut self) -> Result<Option<u16>, Error> {
-        match self.events.recv_timeout(POLL_INTERVAL) {
-            Ok(Event::Measurement(bpm)) => {
-                self.last_received = Instant::now();
-                Ok(bpm)
+impl Client {
+    async fn receive(&mut self) -> Result<u16, Error> {
+        loop {
+            match timeout_at(self.last_received + DEAD_AFTER, self.events.recv()).await {
+                Ok(Some(Event::Measurement(bpm))) => {
+                    self.last_received = Instant::now();
+                    if let Some(bpm) = bpm {
+                        return Ok(bpm);
+                    }
+                }
+                Ok(Some(Event::Disconnected) | None) => {
+                    return Err(Error::Retry("心拍計との接続が切れました".into()));
+                }
+                Err(_) => return Err(Error::Retry("心拍計からのデータが途絶えました".into())),
             }
-            Ok(Event::Disconnected) | Err(RecvTimeoutError::Disconnected) => {
-                Err(Error::Retry("心拍計との接続が切れました".into()))
-            }
-            Err(RecvTimeoutError::Timeout) if self.last_received.elapsed() >= DEAD_AFTER => {
-                Err(Error::Retry("心拍計からのデータが途絶えました".into()))
-            }
-            Err(RecvTimeoutError::Timeout) => Ok(None),
         }
+    }
+}
+
+impl HeartRateSource for Client {
+    fn next(&mut self) -> BoxFuture<'_, Result<u16, Error>> {
+        Box::pin(self.receive())
+    }
+
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        // Drop で通知の停止と切断を行う。WinRT の待ち合わせがあるのでブロッキング用のスレッドで。
+        Box::pin(async move {
+            let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+        })
     }
 }
 
@@ -204,7 +233,7 @@ mod tests {
     #[test]
     #[ignore = "Bluetooth が必要"]
     fn list_devices() {
-        for device in devices().unwrap() {
+        for device in devices_blocking().unwrap() {
             println!("{} {}", device.name, device.id);
         }
     }
@@ -213,11 +242,12 @@ mod tests {
     #[test]
     #[ignore = "ペアリング済みの BLE デバイスが必要"]
     fn connect_first_paired_device() {
-        let device = devices().unwrap().remove(0);
-        match Client::connect(&device.id) {
+        let device = devices_blocking().unwrap().remove(0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        match rt.block_on(Client::connect(device.id)) {
             Ok(mut client) => {
-                for _ in 0..25 {
-                    println!("{:?}", client.poll().map_err(|e| format!("{e:?}")));
+                for _ in 0..5 {
+                    println!("{:?}", rt.block_on(client.receive()));
                 }
             }
             Err(e) => println!("{}: {e:?}", device.name),

@@ -1,23 +1,21 @@
 //! HRMonitor の ingest API (`POST /api/ingest/heart-rates`) への心拍数の送信。
 //!
-//! 受信した値は 1 件ずつ、受信時刻を付けてすぐに送る。送信は専用スレッドで行い、
+//! 受信した値は 1 件ずつ、受信時刻を付けてすぐに送る。送信は専用タスクで行い、
 //! 心拍数の受信と OSC 送信を待たせない。送信に失敗した値は保持して再送するので、
 //! 一時的な障害のあとも受信時刻どおりに履歴が埋まる (サーバー側で冪等)。
 
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        mpsc::{self, Receiver, RecvTimeoutError},
-    },
-    thread::{self, JoinHandle},
+    error::Error as _,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
-use ureq::{
-    Agent,
-    tls::{RootCerts, TlsConfig, TlsProvider},
+use tokio::{
+    runtime::Handle,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender, error::TryRecvError},
+    task::JoinHandle,
 };
 
 pub const DEFAULT_HOST: &str = "hr.sjcl.me";
@@ -89,21 +87,26 @@ pub fn url(host: &str) -> String {
     }
 }
 
-/// 送信スレッドへの入口。drop すると、残りを送り切るか諦めた時点でスレッドが終了する。
+/// 送信タスクへの入口。drop すると、残りを送り切るか諦めた時点でタスクが終了する。
 pub struct Sender {
-    tx: mpsc::Sender<Sample>,
+    tx: UnboundedSender<Sample>,
     state: Arc<Mutex<State>>,
     /// アプリの終了時は送信を待たないので、テストでのみ使う。
     #[cfg_attr(not(test), expect(dead_code))]
-    thread: JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 impl Sender {
-    pub fn start(host: &str, token: &str, notify: impl Fn() + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::channel();
+    pub fn start(
+        runtime: &Handle,
+        host: &str,
+        token: &str,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(State::Idle));
         let runner = Runner {
-            agent: agent(),
+            client: client(),
             url: url(host),
             auth: format!("Bearer {}", token.trim()),
             rx,
@@ -114,40 +117,34 @@ impl Sender {
         Self {
             tx,
             state,
-            thread: thread::spawn(move || runner.run()),
+            task: runtime.spawn(runner.run()),
         }
     }
 
     pub fn send(&self, sample: Sample) {
-        // 送信を止めた後はスレッドが終了しているので、捨てるだけになる。
+        // 送信を止めた後はタスクが終了しているので、捨てるだけになる。
         let _ = self.tx.send(sample);
     }
 
-    /// 送信スレッドの状態を、`Sender` を手放した後も読めるようにする。
+    /// 送信タスクの状態を、`Sender` を手放した後も読めるようにする。
     pub fn state_handle(&self) -> StateHandle {
         StateHandle(self.state.clone())
     }
 
     #[cfg(test)]
-    pub fn finish(self) {
+    pub async fn finish(self) {
         drop(self.tx);
-        self.thread.join().unwrap();
+        self.task.await.unwrap();
     }
 }
 
-fn agent() -> Agent {
-    Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
         .user_agent(USER_AGENT)
         .build()
-        .into()
+        // TLS バックエンドの初期化に失敗したときだけ。送信時のエラーとして表示する。
+        .unwrap_or_default()
 }
 
 enum Error {
@@ -158,17 +155,17 @@ enum Error {
 }
 
 struct Runner<F> {
-    agent: Agent,
+    client: reqwest::Client,
     url: String,
     auth: String,
-    rx: Receiver<Sample>,
+    rx: UnboundedReceiver<Sample>,
     pending: VecDeque<Sample>,
     state: Arc<Mutex<State>>,
     notify: F,
 }
 
 impl<F: Fn()> Runner<F> {
-    fn run(mut self) {
+    async fn run(mut self) {
         let mut backoff = Duration::from_secs(1);
         // 送信元が終了したら、残りを 1 回だけ送って終わる。
         let mut closing = false;
@@ -177,9 +174,9 @@ impl<F: Fn()> Runner<F> {
                 if closing {
                     return;
                 }
-                match self.rx.recv() {
-                    Ok(sample) => self.push(sample),
-                    Err(_) => return,
+                match self.rx.recv().await {
+                    Some(sample) => self.push(sample),
+                    None => return,
                 }
             }
             closing |= self.drain();
@@ -190,7 +187,7 @@ impl<F: Fn()> Runner<F> {
 
             let n = self.pending.len().min(MAX_BATCH);
             let batch: Vec<Sample> = self.pending.iter().take(n).copied().collect();
-            match self.post(&batch) {
+            match self.post(&batch).await {
                 Ok(()) => {
                     self.pending.drain(..n);
                     backoff = Duration::from_secs(1);
@@ -213,7 +210,7 @@ impl<F: Fn()> Runner<F> {
                         "{reason}（{}秒後に再送）",
                         backoff.as_secs()
                     )));
-                    closing = self.wait(backoff);
+                    closing = self.wait(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
             }
@@ -234,24 +231,23 @@ impl<F: Fn()> Runner<F> {
         loop {
             match self.rx.try_recv() {
                 Ok(sample) => self.push(sample),
-                Err(mpsc::TryRecvError::Empty) => return false,
-                Err(mpsc::TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => return true,
             }
         }
     }
 
     /// 待つ間に届いた分も取り込む。送信元が終了していれば true。
-    fn wait(&mut self, duration: Duration) -> bool {
-        let until = std::time::Instant::now() + duration;
+    async fn wait(&mut self, duration: Duration) -> bool {
+        let until = tokio::time::sleep(duration);
+        tokio::pin!(until);
         loop {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            match self.rx.recv_timeout(left) {
-                Ok(sample) => self.push(sample),
-                Err(RecvTimeoutError::Timeout) => return false,
-                Err(RecvTimeoutError::Disconnected) => return true,
+            tokio::select! {
+                () = &mut until => return false,
+                sample = self.rx.recv() => match sample {
+                    Some(sample) => self.push(sample),
+                    None => return true,
+                },
             }
         }
     }
@@ -261,21 +257,24 @@ impl<F: Fn()> Runner<F> {
         self.pending.retain(|s| s.recorded_at >= oldest);
     }
 
-    fn post(&self, samples: &[Sample]) -> Result<(), Error> {
+    async fn post(&self, samples: &[Sample]) -> Result<(), Error> {
         #[derive(Serialize)]
         struct Body<'a> {
             samples: &'a [Sample],
         }
         let response = self
-            .agent
+            .client
             .post(&self.url)
-            .header("Authorization", &self.auth)
-            .send_json(Body { samples })
-            .map_err(|e| match e {
-                ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
-                    Error::Fatal(format!("送信先のホストが不正です: {e}"))
+            .header(reqwest::header::AUTHORIZATION, &self.auth)
+            .json(&Body { samples })
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_builder() {
+                    Error::Fatal(format!("送信先のホストが不正です: {}", describe(&e)))
+                } else {
+                    Error::Retry(format!("送信できません: {}", describe(&e)))
                 }
-                e => Error::Retry(format!("送信できません: {e}")),
             })?;
         match response.status().as_u16() {
             200..=299 => Ok(()),
@@ -302,6 +301,17 @@ impl<F: Fn()> Runner<F> {
     }
 }
 
+/// reqwest のエラーは外側の説明が短いので、原因までつなげて表示する。
+fn describe(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        text.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    text
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -312,7 +322,8 @@ pub mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
-        sync::mpsc::Receiver,
+        sync::mpsc::{self, Receiver},
+        thread,
     };
 
     #[test]
@@ -325,6 +336,10 @@ pub mod tests {
             url("http://127.0.0.1:3001"),
             "http://127.0.0.1:3001/api/ingest/heart-rates"
         );
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().unwrap()
     }
 
     struct Request {
@@ -397,7 +412,8 @@ pub mod tests {
     #[test]
     fn sends_each_sample_with_timestamp_and_token() {
         let (host, rx) = server(vec![200, 200]);
-        let sender = Sender::start(&host, " hrm_token ", || {});
+        let rt = runtime();
+        let sender = Sender::start(rt.handle(), &host, " hrm_token ", || {});
         let before = unix_now();
         sender.send(Sample::now(72));
         let request = recv(&rx);
@@ -425,13 +441,14 @@ pub mod tests {
             serde_json::json!({"samples": [{"bpm": 80, "recorded_at": 1_800_000_000u64}]})
         );
         assert_eq!(sender.state_handle().get(), State::Ok);
-        sender.finish();
+        rt.block_on(sender.finish());
     }
 
     #[test]
     fn failed_samples_are_resent_together_and_out_of_range_dropped() {
         let (host, rx) = server(vec![503, 200]);
-        let sender = Sender::start(&host, "hrm_t", || {});
+        let rt = runtime();
+        let sender = Sender::start(rt.handle(), &host, "hrm_t", || {});
         let now = unix_now();
         sender.send(Sample {
             bpm: 70,
@@ -453,13 +470,14 @@ pub mod tests {
             .map(|s| s["bpm"].as_u64().unwrap())
             .collect();
         assert_eq!(bpms, [70, 71, 72]);
-        sender.finish();
+        rt.block_on(sender.finish());
     }
 
     #[test]
     fn unauthorized_stops_sending() {
         let (host, rx) = server(vec![401]);
-        let sender = Sender::start(&host, "hrm_bad", || {});
+        let rt = runtime();
+        let sender = Sender::start(rt.handle(), &host, "hrm_bad", || {});
         sender.send(Sample::now(70));
         recv(&rx);
         let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -468,6 +486,6 @@ pub mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         sender.send(Sample::now(71));
-        sender.finish();
+        rt.block_on(sender.finish());
     }
 }
